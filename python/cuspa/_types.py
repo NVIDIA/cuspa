@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -88,6 +89,35 @@ def _require_array(
 def _require_stream(stream: int) -> None:
     if isinstance(stream, bool) or not isinstance(stream, int) or stream < 0:
         raise ValueError("stream must be a non-negative integer CUDA stream handle")
+    if stream > sys.maxsize:
+        # CuPy holds a handle in a signed pointer, and puts a stream on its
+        # thread's stack of streams before it converts the handle: a larger
+        # one would stay there and fail every later stream block of the thread.
+        raise ValueError("stream must be a CUDA stream handle, which fits a pointer")
+
+
+class _StreamHandle:
+    """A raw CUDA stream handle, as the CUDA stream protocol presents one."""
+
+    __slots__ = ("_handle",)
+
+    def __init__(self, handle: int) -> None:
+        self._handle = handle
+
+    def __cuda_stream__(self) -> tuple[int, int]:
+        return 0, self._handle
+
+
+def _cupy_stream(cp: Any, stream: int) -> Any:
+    """Return the CuPy stream of a raw handle, which stays its caller's to end."""
+    if not stream:
+        return cp.cuda.Stream.null
+    wrap = getattr(cp.cuda.Stream, "from_external", None)
+    if wrap is None:
+        # CuPy before 14 knows a foreign stream by this class alone. Later
+        # ones deprecate it, and a warning may be an error to the caller.
+        return cp.cuda.ExternalStream(stream)
+    return wrap(_StreamHandle(stream))
 
 
 def _empty_like(ref: Any, shape: tuple[int, ...] | int, dtype: Any = None) -> Any:

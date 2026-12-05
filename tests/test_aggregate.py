@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+import gc
+import warnings
+import weakref
+
 import pytest
 
 cp = pytest.importorskip("cupy")
@@ -418,14 +422,19 @@ def test_exact_host_csr_handles_duplicates_and_empty_rows(monkeypatch, source):
 
         def exhausted(a, b, **kwargs):
             if a is not None:
-                raise RuntimeError("CUDA error: out of memory")
+                raise MemoryError("CUDA error: out of memory")
             return b
 
         monkeypatch.setattr(aggregate_mod, "_merge_csr", exhausted)
     batches = [(points, ids)] * 3
-    csr = cs.tl.aggregate_to_cells(
-        iter(batches) if source == "iterator" else batches, polys, 600, num_cells=5
-    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        csr = cs.tl.aggregate_to_cells(
+            iter(batches) if source == "iterator" else batches, polys, 600, num_cells=5
+        )
+    # Only CuPy batches change container, so only they warn.
+    moved = [w for w in caught if "count matrix in NumPy" in str(w.message)]
+    assert len(moved) == (source != "numpy")
     assert isinstance(csr.data, np.ndarray)
     assert csr.shape == (5, 600) and csr.indices.dtype == csr.indptr.dtype == np.int64
     assert csr.indptr.tolist() == [0, 2, 3, 3, 3, 3]
@@ -479,6 +488,206 @@ def test_aggregate_does_not_return_partial_input_on_source_error():
 
     with pytest.raises(MemoryError, match="second batch"):
         cs.tl.aggregate_to_cells(broken(), polys, 1)
+
+
+@pytest.mark.parametrize("source", ["numpy", "device"])
+@pytest.mark.parametrize("short", [None, "merge", "batch"])
+def test_aggregate_holds_no_batch_past_the_next(monkeypatch, source, short):
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    xp = np if source == "numpy" else cp
+    given, alive = [], []
+
+    def held():
+        return [i for i, batch in enumerate(given) if batch() is not None]
+
+    def batches():
+        for gene in range(6):
+            # The batches given before that the count still holds.
+            alive.append(held())
+            points = xp.asarray([[0, 0], [0, 0], [5, 5]], dtype=xp.float32)
+            given.append(weakref.ref(points))
+            yield points, xp.asarray([gene, 1, 0], dtype=xp.int32)
+            del points
+        alive.append(held())
+
+    calls = {"merge": 0, "batch": 0}
+
+    def merge(a, b, **kwargs):
+        if a is not None:
+            calls["merge"] += 1
+            if short == "merge" and calls["merge"] == 2:
+                raise MemoryError("GPU merge exhausted its workspace")
+        return _merge_csr(a, b, **kwargs)
+
+    def one_batch(*args, function=aggregate_mod._aggregate_one_batch, **kwargs):
+        calls["batch"] += 1
+        if short == "batch" and calls["batch"] == 3:
+            # The batch that ran out is counted again, for the host matrix.
+            raise MemoryError("GPU batch exhausted its workspace")
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(aggregate_mod, "_merge_csr", merge)
+    monkeypatch.setattr(aggregate_mod, "_aggregate_one_batch", one_batch)
+    gc.collect()
+    gc.disable()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            csr = cs.tl.aggregate_to_cells(batches(), polys, 6, num_cells=2)
+        # A batch is let go once the next has arrived, the first as any other
+        # and one that ran out of memory with them: the batches of a source
+        # are held one at a time, on the device as in host memory.
+        assert alive == [[], *([i] for i in range(6))]
+        assert held() == []
+    finally:
+        gc.enable()
+    assert isinstance(csr.data, np.ndarray) == (source == "numpy" or short is not None)
+    assert csr.indptr.tolist() == [0, 6, 6] and csr.indices.tolist() == list(range(6))
+    assert csr.data.tolist() == [1, 7, 1, 1, 1, 1]
+
+
+def test_batches_chained_behind_a_first_are_kept_by_no_name_of_the_chain():
+    class Batch:
+        """Stands for the arrays of a batch."""
+
+    given, alive = [], []
+
+    def source():
+        for _ in range(3):
+            # The batches given before that anyone still holds.
+            alive.append([i for i, batch in enumerate(given) if batch() is not None])
+            batch = Batch()
+            given.append(weakref.ref(batch))
+            yield batch
+            del batch
+
+    first = Batch()
+    given.append(weakref.ref(first))
+    chained = aggregate_mod._after(first, source())
+    del first
+    for batch in chained:
+        del batch
+    # A reader that lets go of a batch before it asks for the next finds the
+    # batch gone by then: the chain keeps none it has given, the first as
+    # any other.
+    assert len(given) == 4 and alive == [[], [], []]
+
+
+@pytest.mark.parametrize("source", ["numpy", "device"])
+@pytest.mark.parametrize("failing", ["download", "batch"])
+def test_aggregate_holds_nothing_of_host_counts_that_fail(monkeypatch, source, failing):
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    # The index of the polygons is theirs to keep.
+    polys.ensure_index()
+    xp = np if source == "numpy" else cp
+    given = []
+
+    def batches():
+        for gene in range(6):
+            pair = [
+                xp.asarray([[0, 0], [0, 0], [5, 5]], dtype=xp.float32),
+                xp.asarray([gene, 1, 0], dtype=xp.int32),
+            ]
+            given.append(weakref.ref(pair[0]))
+            # In no variable of the source, which waits here.
+            yield pair.pop(0), pair.pop()
+
+    merges = []
+
+    def merge(a, b, **kwargs):
+        if a is not None:
+            merges.append(None)
+            if len(merges) == 2:
+                # The counts no longer fit the device: the matrix is built in
+                # host memory, of the counts made so far and of the batches
+                # that remain.
+                raise MemoryError("GPU merge exhausted its workspace")
+        return _merge_csr(a, b, **kwargs)
+
+    def records(csr):
+        del csr
+        raise OSError("the counts made so far are not downloaded")
+
+    def one_batch(*args, function=aggregate_mod._aggregate_one_batch, **kwargs):
+        if len(merges) == 2:
+            # The arrays of the batch are none of this call's.
+            del args, kwargs
+            raise OSError("a batch that remains is not counted")
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(aggregate_mod, "_merge_csr", merge)
+    if failing == "download":
+        monkeypatch.setattr(aggregate_mod, "_count_records", records)
+    else:
+        monkeypatch.setattr(aggregate_mod, "_aggregate_one_batch", one_batch)
+    pairs = batches()
+    pool = cp.get_default_memory_pool()
+    gc.collect()
+    gc.disable()
+    try:
+        held = pool.used_bytes()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            with pytest.raises(OSError, match="not downloaded|not counted") as raised:
+                cs.tl.aggregate_to_cells(pairs, polys, 6, num_cells=2)
+        # The caller keeps the error, and with it the call that built the
+        # matrix. Neither the batch in hand nor the counts on the device that
+        # were still to be downloaded wait for the error to go.
+        count = 3 if failing == "download" else 4
+        assert len(given) == count
+        assert not any(batch() is not None for batch in given)
+        assert pool.used_bytes() == held
+        # The source is the caller's, and gives its next batch.
+        assert len(next(pairs)) == 2 and len(given) == count + 1
+        del raised
+    finally:
+        gc.enable()
+
+
+def test_aggregate_holds_no_counts_whose_download_fails(monkeypatch):
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    # The index of the polygons is theirs to keep.
+    polys.ensure_index()
+
+    class Undelivered:
+        """The counts of a matrix on the device that no download returns."""
+
+        def get(self):
+            raise OSError("the counts are not downloaded")
+
+    batches = [
+        (
+            np.asarray([[0, 0], [0, 0], [5, 5]], dtype=np.float32),
+            np.asarray([gene, 1, 0], dtype=np.int32),
+        )
+        for gene in range(3)
+    ]
+    merges = []
+
+    def merge(a, b, **kwargs):
+        merges.append(None)
+        counts = _merge_csr(a, b, **kwargs)
+        if len(merges) > len(batches):
+            # Every batch is counted: these are the counts of the call.
+            counts.data = Undelivered()
+        return counts
+
+    monkeypatch.setattr(aggregate_mod, "_merge_csr", merge)
+    pool = cp.get_default_memory_pool()
+    gc.collect()
+    gc.disable()
+    try:
+        held = pool.used_bytes()
+        with pytest.raises(OSError, match="not downloaded") as raised:
+            cs.tl.aggregate_to_cells(batches, polys, 3, num_cells=1)
+        # The caller keeps the error, and with it the call that counted. The
+        # rows and columns of the matrix on the device, which were downloaded
+        # before, do not wait for the error to go.
+        assert len(merges) == len(batches) + 1
+        assert pool.used_bytes() == held
+        del raised
+    finally:
+        gc.enable()
 
 
 @pytest.mark.parametrize("fmt", ["parquet", "ipc"])

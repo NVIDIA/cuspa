@@ -44,28 +44,29 @@ def test_file_dataset_coordinates_preserve_partitions_and_filters(tmp_path, fmt)
         np.testing.assert_array_equal(np.concatenate(got), expected)
 
 
-def test_prefetch_closes_source_after_one_pending_batch():
+def test_ordered_map_keeps_order_bounds_lookahead_and_closes_source():
     from threading import Event
 
-    from cuspa.io._points import _prefetch_one
+    from cuspa.io._points import _ordered_map
 
-    pending, closed = Event(), Event()
+    closed = Event()
     seen = []
 
     def batches():
         try:
-            for i in range(4):
+            for i in range(40):
                 seen.append(i)
-                if i == 1:
-                    pending.set()
                 yield i
         finally:
             closed.set()
 
-    reader = _prefetch_one(batches())
-    assert next(reader) == 0 and pending.wait(5)
+    assert list(_ordered_map(lambda i: i * i, batches())) == [i * i for i in range(40)]
+    closed.clear()
+    seen.clear()
+    reader = _ordered_map(lambda i: -i, batches(), workers=2)
+    assert next(reader) == 0 and seen == [0, 1, 2, 3, 4]
     reader.close()
-    assert closed.is_set() and seen == [0, 1]
+    assert closed.is_set() and seen == [0, 1, 2, 3, 4]
 
 
 def test_dictionary_scan_bounds_row_groups_and_preserves_arrow_projection(

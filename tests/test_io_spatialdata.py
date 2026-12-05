@@ -206,6 +206,65 @@ def test_transcript_partitions_share_eager_gene_codes(categorical):
     np.testing.assert_array_equal(np.concatenate(xy), frame[["x", "y"]])
 
 
+def test_dictionary_columns_without_declared_categories_are_scanned(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    rng = np.random.default_rng(2)
+    x, y = rng.uniform(-1, 11, (2, 2000))
+    genes = [f"g{i % 7}" for i in range(2000)]
+    # Without pandas metadata, Dask calls the categories of an Arrow dictionary
+    # known and lists none. The partitions have them.
+    table = pa.table({"x": x, "y": y, "gene": pa.array(genes).dictionary_encode()})
+    pq.write_table(table, tmp_path / "points.parquet", row_group_size=500)
+    frame = dd.read_parquet(tmp_path / "points.parquet")
+    polys = cs.io.from_spatialdata(_tiny_sdata(), "cells")
+    counts = cs.tl.aggregate_to_cells(frame, polys, gene_column="gene")
+    expected = cs.tl.aggregate_to_cells(frame.compute(), polys, gene_column="gene")
+    assert counts.gene_names == expected.gene_names == sorted(set(genes))
+    assert counts.nnz > 7
+    for field in ("indptr", "indices", "data"):
+        np.testing.assert_array_equal(getattr(counts, field), getattr(expected, field))
+
+
+def test_stored_feature_keys_are_read_once(tmp_path, monkeypatch):
+    from cuspa.io import _points
+    from cuspa.tl import _aggregate
+
+    rng = np.random.default_rng(4)
+    x, y = rng.uniform(-1, 11, (2, 3000))
+    # Neither sorted nor all used: only the categories themselves give this.
+    names = ["GENE_C", "GENE_A", "GENE_Z", "GENE_B"]
+    gene = pd.Categorical(rng.choice(names[:3], 3000), categories=names)
+    frame = pd.DataFrame({"x": x, "y": y, "gene": gene})
+    # SpatialData keeps a feature key as a categorical column.
+    points = sd.models.PointsModel.parse(frame, feature_key="gene")
+    sd.SpatialData(points={"transcripts": points}).write(tmp_path / "store.zarr")
+    stored = sd.read_zarr(tmp_path / "store.zarr").points["transcripts"]
+    assert str(stored["gene"].dtype) == "category" and not stored["gene"].cat.known
+    assert list(stored["gene"].compute().cat.categories) == names
+    staged = []
+
+    def aggregate(*args, function=_aggregate._aggregate_staged):
+        staged.append(function(*args))
+        return staged[-1]
+
+    monkeypatch.setattr(_aggregate, "_aggregate_staged", aggregate)
+    polys = cs.io.from_spatialdata(_tiny_sdata(), "cells")
+    counts = cs.tl.aggregate_to_cells(stored, polys, gene_column="gene")
+    assert staged == [counts]
+    # The partitions give the same matrix, and so does the frame in memory.
+    monkeypatch.setattr(_points, "_row_groups", lambda *args, **kwargs: None)
+    for source in (stored, stored.compute()):
+        expected = cs.tl.aggregate_to_cells(source, polys, gene_column="gene")
+        assert counts.gene_names == expected.gene_names == names
+        for field in ("indptr", "indices", "data"):
+            np.testing.assert_array_equal(
+                getattr(counts, field), getattr(expected, field)
+            )
+    assert len(staged) == 1 and counts.nnz > 3
+
+
 def test_transcripts_from_spatialdata_categorical_gene_ids():
     sdata = _tiny_sdata()
     tx = cs.io.transcripts_from_spatialdata(sdata, "transcripts")

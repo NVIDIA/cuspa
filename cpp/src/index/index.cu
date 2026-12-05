@@ -171,6 +171,7 @@ template <typename Device>
 void bind_index_device(nb::module_& m) {
   m.def("compute_poly_aabbs",
         &cuspa::compute_poly_aabbs_entry<Device>,
+        nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("part_offsets"),
         nb::arg("ring_offsets"),
         nb::arg("poly_points_xy"),
@@ -179,6 +180,7 @@ void bind_index_device(nb::module_& m) {
 
   m.def("compute_index_size",
         &cuspa::compute_index_size_entry<Device>,
+        nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("aabbs"),
         nb::arg("origin_x"),
         nb::arg("origin_y"),
@@ -190,6 +192,7 @@ void bind_index_device(nb::module_& m) {
 
   m.def("build_index",
         &cuspa::build_index_entry<Device>,
+        nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("aabbs"),
         nb::arg("origin_x"),
         nb::arg("origin_y"),

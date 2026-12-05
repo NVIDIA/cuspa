@@ -45,7 +45,13 @@ spatialdata = [
   "pyarrow>=14",
   "shapely>=2.0",
 ]
-test = ["pytest>=8", "pytest-timeout>=2.3", "scipy>=1.13"]
+test = [
+  "dask[dataframe]",
+  "pyarrow>=14",
+  "pytest>=8",
+  "pytest-timeout>=2.3",
+  "scipy>=1.13",
+]
 
 [project.urls]
 Homepage = "https://github.com/NVIDIA/cuspa"
@@ -143,4 +149,4 @@ geopandas = "gpd"
 
 [tool.codespell]
 skip = "build,data,.git,*.lock,*.parquet,*.zarr,*.zip"
-ignore-words-list = "nd,arange"
+ignore-words-list = "nd,arange,notin"
