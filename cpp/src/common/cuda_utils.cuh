@@ -8,6 +8,8 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -15,16 +17,31 @@ namespace cuspa {
 
 // --- small CUDA helpers -----------------------------------------------------
 
+// Python sees std::bad_alloc as MemoryError, so callers can retry in smaller batches.
+struct DeviceOutOfMemory : std::bad_alloc {
+  char const* what() const noexcept override { return "CUDA error: out of memory"; }
+};
+
 #define CS_CHECK(expr)                                                                  \
   do {                                                                                  \
     auto _err = (expr);                                                                 \
     if (_err != cudaSuccess) {                                                          \
       (void)cudaGetLastError();                                                         \
+      if (_err == cudaErrorMemoryAllocation)                                            \
+        throw ::cuspa::DeviceOutOfMemory{};                                             \
       throw std::runtime_error(std::string{"CUDA error: "} + cudaGetErrorString(_err)); \
     }                                                                                   \
   } while (0)
 
 void* allocate_scratch(std::size_t bytes, cudaStream_t stream);
+
+// Smallest b with 2^b >= count, so the values [0, count) fit in b bits.
+inline int bits_to_hold(std::uint64_t count) {
+  int bits = 0;
+  while (bits < 64 && (std::uint64_t{1} << bits) < count)
+    ++bits;
+  return bits;
+}
 
 struct DeviceScratch {
   void* ptr     = nullptr;

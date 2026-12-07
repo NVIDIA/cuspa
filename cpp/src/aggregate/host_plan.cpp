@@ -5,10 +5,15 @@
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
+#include <sys/mman.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
+#include <memory_resource>
+#include <mutex>
+#include <new>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -33,9 +38,85 @@ struct Page {
   std::int64_t start{};
 };
 
+// Blocks of memory mapped on their own and filled in order. They return to
+// the system when the plan that took them ends: the allocator of the process
+// keeps what a thread frees for that thread, and the thread that fills a plan
+// asks only once. They take huge pages where the system gives them, which the
+// marks of a sparse matrix find faster.
+//
+// The blocks grow from one too small for a huge page, so that a plan of a few
+// pages takes a few kilobytes, up to a bound. A block that kept growing with
+// the plan would be a third of it, mapped whole before a page is in it, and a
+// limit on the address space of the process counts it from then on.
+class MappedBlocks final : public std::pmr::memory_resource {
+  static constexpr std::size_t first = std::size_t{1} << 16, largest = std::size_t{1} << 25;
+  struct Block {
+    void* start;
+    std::size_t bytes;
+  };
+  std::vector<Block> blocks_;
+  std::uintptr_t free_ = 0;
+  std::size_t left_ = 0, next_ = first;
+
+  static void* map(std::size_t bytes) {
+    void* block = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (block == MAP_FAILED)
+      throw std::bad_alloc();
+    // A hint: systems without transparent huge pages reject it.
+    madvise(block, bytes, MADV_HUGEPAGE);
+    return block;
+  }
+  // A process out of map entries cannot cut a block out of a mapping that it
+  // shares with the blocks of other plans: the addresses stay taken then.
+  // The pages go back all the same.
+  static void unmap(void* block, std::size_t bytes) noexcept {
+    if (munmap(block, bytes) != 0)
+      madvise(block, bytes, MADV_DONTNEED);
+  }
+  void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+    // The buckets of a large map are mapped alone, and unmapped when the map
+    // replaces them. Everything else is smaller than any block.
+    if (bytes >= first)
+      return map(bytes);
+    auto skip = -free_ & (alignment - 1);
+    if (left_ < skip + bytes) {
+      blocks_.reserve(blocks_.size() + 1);
+      free_ = reinterpret_cast<std::uintptr_t>(map(next_));
+      blocks_.push_back({reinterpret_cast<void*>(free_), next_});
+      left_ = next_;
+      skip  = 0;
+      next_ = std::min(next_ + next_ / 2, largest);
+    }
+    auto at = free_ + skip;
+    free_   = at + bytes;
+    left_ -= skip + bytes;
+    return reinterpret_cast<void*>(at);
+  }
+  void do_deallocate(void* block, std::size_t bytes, std::size_t) override {
+    if (bytes >= first)
+      unmap(block, bytes);
+  }
+  bool do_is_equal(std::pmr::memory_resource const& other) const noexcept override {
+    return this == &other;
+  }
+
+public:
+  ~MappedBlocks() override {
+    for (auto const& block : blocks_)
+      unmap(block.start, block.bytes);
+  }
+};
+
 class HostCSRPlan {
-  std::int64_t cells_, genes_, size_ = -1;
-  std::unordered_map<std::int64_t, Page> pages_;
+  std::int64_t cells_, genes_;
+  // Negative until nnz() has placed every page. The bindings release the GIL,
+  // so a caller on another thread may read it while nnz() runs.
+  std::atomic<std::int64_t> size_{-1};
+  // Held while the pages or their order change: by mark() and by nnz().
+  std::mutex sizing_;
+  // The pages are never freed one at a time, so they fill blocks in order.
+  MappedBlocks blocks_;
+  std::pmr::unordered_map<std::int64_t, Page> pages_{&blocks_};
   std::vector<std::int64_t> order_;
   std::vector<Page*> directory_;
 
@@ -76,7 +157,10 @@ class HostCSRPlan {
             if (!directory_.empty())
               directory_[id] = page;
           } else {
-            page = &pages_.at(id);
+            auto found = pages_.find(id);
+            if (found == pages_.end())
+              throw std::out_of_range("cell/gene pair missing from first pass");
+            page = &found->second;
           }
         }
         last = id;
@@ -108,24 +192,31 @@ public:
     if (cells && genes > std::numeric_limits<std::int64_t>::max() / cells)
       throw std::overflow_error("matrix keys exceed int64");
   }
-  void mark(Input labels, Input genes) { visit<true>(labels, genes, nullptr, nullptr); }
+  void mark(Input labels, Input genes) {
+    std::lock_guard<std::mutex> lock(sizing_);
+    visit<true>(labels, genes, nullptr, nullptr);
+  }
   std::int64_t nnz() {
+    // A second caller waits for the size instead of sorting the same order.
+    std::lock_guard<std::mutex> lock(sizing_);
     if (size_ >= 0)
       return size_;
     order_.reserve(pages_.size());
     for (auto const& item : pages_)
       order_.push_back(item.first);
     std::sort(order_.begin(), order_.end());
-    size_ = 0;
+    std::int64_t size = 0;
     for (auto id : order_) {
       auto& page = pages_.at(id);
-      page.start = size_;
+      page.start = size;
       for (int w = 0; w < Page::words; ++w) {
-        page.prefix[w] = static_cast<std::uint16_t>(size_ - page.start);
-        size_ += __builtin_popcountll(page.bits[w]);
+        page.prefix[w] = static_cast<std::uint16_t>(size - page.start);
+        size += __builtin_popcountll(page.bits[w]);
       }
     }
-    return size_;
+    // layout() and add() take the plan from here on, and mark() no longer does.
+    size_ = size;
+    return size;
   }
   template <typename I>
   void layout(Vector<I> indptr, Vector<I> indices) {
@@ -167,21 +258,30 @@ void bind_host_plan(nb::module_& m) {
   using namespace nb::literals;
   nb::class_<HostCSRPlan>(m, "HostCSRPlan")
       .def(nb::init<std::int64_t, std::int64_t>(), "cells"_a, "genes"_a)
-      .def("mark", &HostCSRPlan::mark, "labels"_a.noconvert(), "genes"_a.noconvert())
-      .def("nnz", &HostCSRPlan::nnz)
+      // The per-transcript loops touch no Python state. Let the reader thread run.
+      .def("mark",
+           &HostCSRPlan::mark,
+           "labels"_a.noconvert(),
+           "genes"_a.noconvert(),
+           nb::call_guard<nb::gil_scoped_release>())
+      // Sizing and laying out a large matrix takes as long as a pass over it.
+      .def("nnz", &HostCSRPlan::nnz, nb::call_guard<nb::gil_scoped_release>())
       .def("layout",
            &HostCSRPlan::layout<std::int32_t>,
            "out_indptr"_a.noconvert(),
-           "out_indices"_a.noconvert())
+           "out_indices"_a.noconvert(),
+           nb::call_guard<nb::gil_scoped_release>())
       .def("layout",
            &HostCSRPlan::layout<std::int64_t>,
            "out_indptr"_a.noconvert(),
-           "out_indices"_a.noconvert())
+           "out_indices"_a.noconvert(),
+           nb::call_guard<nb::gil_scoped_release>())
       .def("add",
            &HostCSRPlan::add,
            "labels"_a.noconvert(),
            "genes"_a.noconvert(),
            "out_data"_a.noconvert(),
-           "counts"_a.noconvert() = nb::none());
+           "counts"_a.noconvert() = nb::none(),
+           nb::call_guard<nb::gil_scoped_release>());
 }
 }  // namespace cuspa

@@ -61,10 +61,127 @@ csr = cs.tl.aggregate_to_cells(sdata.points["transcripts"], polygons)
 ```
 
 The resulting `csr.gene_names` gives the column order. For a plain Parquet-backed
-frame, cuSpa reads only coordinates and the requested gene column. String gene
-labels require an initial gene-only scan to establish the vocabulary.
-For a transformed frame, the largest computed source partition affects host
-memory use.
+frame, cuSpa reads only coordinates and the requested gene column: by row group
+where that column is text, as the next section describes. For a frame that is
+read by partition, string gene labels require an initial gene-only scan to
+establish the vocabulary, and the largest computed source partition affects
+host memory use.
+
+## Points in Parquet files
+
+cuSpa reads points that are stored in Parquet files by row group. Worker
+threads, as many as `pyarrow.cpu_count()`, decode the row groups into
+page-locked memory while the GPU works on the batch before. Gene ids come from
+the dictionary codes of each row group, without a scan for the names. In a
+process that cannot start a thread, the call raises `RuntimeError`.
+`assign_points`, `overlap_pairs` and `aggregate_to_cells` read these sources
+that way:
+
+- a Dask frame over Parquet files, such as `dask.dataframe.read_parquet(path)`
+  or the points that SpatialData reads from a store or parses from such a
+  frame: as it is, under one row filter, or with scaled coordinates;
+- an Arrow dataset, `pyarrow.dataset.dataset(path, format="parquet")`: as it
+  is, or under `Dataset.filter`.
+
+`cs.io.transcripts_from_spatialdata` reads such a frame the same way, into
+float32 or float64 coordinates. A gene column that a call reads has a string
+dtype in a frame, and is text or a dictionary of text in a dataset.
+
+A row filter is one mask over columns of the frame that it filters:
+
+```python
+import dask.dataframe as dd
+
+points = dd.read_parquet(path)
+good = points[points.is_gene & (points.qv >= 20)]
+probes = points[~points.feature_name.str.startswith("NegControl")]
+listed = points[~points.feature_name.isin(controls)]
+csr = cs.tl.aggregate_to_cells(good, polygons)
+```
+
+The mask joins tests with `&`, `|` and `~`, and counts at most 16 tests and
+operators together. A test is one of:
+
+- a boolean column;
+- `<`, `<=`, `>`, `>=`, `==` or `!=` of a number column and a Python `int` or
+  `float` that the type of the column holds exactly. A float32 column holds
+  `20` and `20.5`, and does not hold `20.3`. A 64-bit integer column takes an
+  `int`;
+- `isin` with a list, tuple, set or array of strings, or `str.startswith` with
+  one string, on a text column of Dask's `string` dtype.
+
+The number and boolean columns of a mask hold no missing values. cuSpa
+evaluates the mask first, on the columns that it tests, and then reads the row
+groups that keep a row.
+
+Scaled coordinates are `x`, `y` or both, each multiplied by a Python number
+within the range of its type, in one `assign`:
+
+```python
+microns = points.assign(x=points.x * 0.2125, y=points.y * 0.2125)
+```
+
+`Dataset.filter` takes any expression that Arrow evaluates.
+`aggregate_to_cells` reads the gene column as a dictionary, so a text function
+of that column needs a cast:
+
+```python
+import pyarrow.compute as pc
+import pyarrow.dataset as ds
+
+dataset = ds.dataset(path, format="parquet")
+good = dataset.filter(ds.field("is_gene") & (ds.field("qv") >= 20))
+name = ds.field("feature_name").cast("string")
+probes = dataset.filter(~pc.starts_with(name, "NegControl"))
+csr = cs.tl.aggregate_to_cells(probes, polygons)
+```
+
+The files share one schema. They hold `x` and `y` as float32 or float64, both
+of one type, and no row group of more than `2**24` rows.
+
+cuSpa reads any other source in bounded batches, or one partition of the frame
+at a time, which is slower. The common cases, and what to write instead:
+
+- A categorical gene column, which is how SpatialData holds a feature key.
+  `aggregate_to_cells` and `transcripts_from_spatialdata` read a frame by
+  partition where they read such a column. So does every call on a frame
+  whose feature key `PointsModel.parse` has turned into categories, until the
+  points are written to a store and read back. `aggregate_to_cells` reads the
+  Arrow dataset of the same files by row group. Its gene names are then the
+  sorted names that occur, where the frame lists its categories.
+- Two steps on a frame: two filters, a filter and a scale, two `assign` calls,
+  or a selection of columns. Join the filters into one mask, as in
+  `points[first & second]`, and select no columns: cuSpa reads only the ones
+  it needs.
+- A mask that is applied in another way, such as `points.loc[mask]` or
+  `points.query(...)`. Write `points[mask]`.
+- A test that the list above lacks, such as a comparison of text or of two
+  columns, `isna`, `str.contains`, `isin` of numbers, or a comparison with a
+  NumPy number. Write `isin([name])` for `== name`, pass `value.item()` for a
+  NumPy number, or filter the Arrow dataset.
+- A coordinate that is computed in another way, such as a division, an offset
+  or a NumPy factor, and any scaled coordinate where numexpr is installed and
+  pandas uses it (`compute.use_numexpr`).
+- A frame that is read with `filters=` or a `dtype_backend`, a dataset with
+  partition keys or reading options of its own, a dataset made from a
+  `_metadata` file when a gene column is read, and an `out=` of
+  `assign_points` that is not a NumPy array.
+- A dataset of more than 1024 row groups that hold fewer than 4096 rows on
+  average, and a filtered or scaled frame with more row groups than 32 for
+  each partition and one for every 4096 rows, or every 16384 rows where the
+  call reads no gene column. cuSpa reads such a dataset faster in bounded
+  batches and such a frame faster by partition; larger row groups are read
+  by row group.
+
+A read by row group holds a batch of row groups on the GPU beside the work of
+the call, and up to four in `aggregate_to_cells`. A read that finds no room
+there starts again at the first row, in bounded batches or by partition.
+In `aggregate_to_cells`, a count matrix that outgrows the GPU is built in
+host memory instead. That takes a read of the gene column and two reads of
+the points: one sizes the matrix, the other fills it. In host memory a read
+holds up to 14 page-locked batches. They stay in CuPy's pinned memory pool
+after the call, until
+`cupy.get_default_pinned_memory_pool().free_all_blocks()` frees them.
 
 ## Buffer lifetime and streams
 

@@ -383,8 +383,8 @@ jobs:
           environment=".wheel-venv-cu${CUDA_MAJOR}"
           uv venv --python "$PYTHON_VERSION" "$environment"
           uv pip install --python "$environment/bin/python" \
-            "cupy-cuda${CUDA_MAJOR}x[ctk]>=14" \
-            pytest pytest-cov pytest-timeout scipy
+            "cupy-cuda${CUDA_MAJOR}x[ctk]>=14" "dask[dataframe]" \
+            pyarrow pytest pytest-cov pytest-timeout scipy
           mapfile -t wheels < <(
             find "wheelhouse-cu${CUDA_MAJOR}-x86_64" -maxdepth 1 -type f \
               -name "cuspa_cu${CUDA_MAJOR}-*.whl" -print

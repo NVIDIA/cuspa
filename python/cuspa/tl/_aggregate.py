@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
@@ -19,6 +20,7 @@ from .._types import (
     _require_array,
     _require_stream,
 )
+from ..io import _points, _staging
 from ._assign import _as_2d_xy, _empty_int32_like, _oom, assign_points
 
 if TYPE_CHECKING:
@@ -28,6 +30,8 @@ if TYPE_CHECKING:
 # Largest non-zero count that int32 indptr and indices can address. Beyond
 # it, aggregate_to_cells switches both to int64, as scipy does.
 _INT32_MAX = 2**31 - 1
+# Batches of row groups that one reduction counts on the device.
+_STAGED_BATCHES = 4
 
 
 @dataclass(slots=True)
@@ -233,6 +237,148 @@ def _host_csr(shape, first, replay):
     return counts
 
 
+def _fold(runs, stream, *, every=False):
+    """Merge the last CSR runs while they are of similar size, or all of them.
+
+    As in a binary counter, so that an entry is rewritten a logarithmic number
+    of times instead of once per batch.
+    """
+    while len(runs) > 1 and (every or runs[-2].nnz <= 2 * runs[-1].nnz):
+        a, b = sorted(runs[-2:], key=lambda run: -run.nnz)
+        if b.nnz > _INT32_MAX:
+            # A merge takes int64 indices on its first side only.
+            raise MemoryError("count matrix too large to merge on the device")
+        runs[-2:] = [_merge_csr(a, b, stream=stream)]
+
+
+def _staged_host(plan, count, num_genes, num_cells, batches):
+    """Count the row groups of ``plan`` into a matrix in host memory, in three reads.
+
+    The gene column is read first: the sorted names of the genes that occur
+    are the columns, which they take as ids. One read of the table marks the
+    cell and gene pairs that occur, which sizes the matrix, and one adds their
+    counts, on a thread of its own while the device counts ``batches`` at a time.
+    """
+    import cupy as cp
+    import pyarrow as pa
+
+    only = plan._replace(columns={"gene": plan.columns["gene"]})
+    with _staging.Stage(only, cp, names=_core.NameTable()) as stage:
+        for (codes,), parts in stage.columns():
+            stage.gene_ids(codes, parts, codes)
+        genes = stage.genes()[0]
+    if num_genes is not None and num_genes != len(genes):
+        raise ValueError("num_genes differs from the table's gene vocabulary")
+    shape = num_cells, len(genes)
+    matrix = _core.HostCSRPlan(*shape)
+    names = _core.NameTable()
+    listed = pa.chunked_array([pa.array(genes, pa.string()).dictionary_encode()])
+    _staging._encode(names, listed, np.empty(len(genes), np.int32))
+
+    def size():
+        """Size the matrix from its marks; a worker lists its entries meanwhile."""
+        nnz = matrix.nnz()
+        dtype = np.int64 if nnz > _INT32_MAX else np.int32
+        arrays = np.empty(num_cells + 1, dtype), np.empty(nnz, dtype)
+        stage.submit(matrix.layout, *arrays)
+        return CSRMatrix(*arrays, np.zeros(nnz, np.int32), shape, genes)
+
+    def record(slot, sized, cells, columns, values):
+        """Mark the entries of a slot, or add them to the sized matrix."""
+        try:
+            if sized is None:
+                matrix.mark(cells, columns)
+            else:
+                matrix.add(cells, columns, sized.result().data, values)
+        finally:
+            stage.free.put(slot)
+
+    with _staging.Stage(plan, cp, names=names) as stage, ThreadPoolExecutor(1) as host:
+        for marked in range(2):
+            # The thread sizes the matrix while the read of the counts starts.
+            sized = host.submit(size) if marked else None
+            tasks = []
+            for (x, y, codes), parts in stage.columns(batches):
+                stage.gene_ids(codes, parts, codes)
+                # Any other name has a later id, and no row had it at first.
+                if int(codes.max()) >= len(genes):
+                    raise _staging.Unreadable("genes changed between the reads")
+                run = count(x, y, codes)
+                # The cell of an entry: the row pointers at or before it.
+                cells = cp.searchsorted(run.indptr[1:], cp.arange(run.nnz), "right")
+                # A slot has room for the entries of a batch. The marks take no counts.
+                arrays = (cells.astype(cp.int32), run.indices, run.data)[: 2 + marked]
+                for start in range(0, run.nnz, stage.batch_rows):
+                    slot = stage.acquire()
+                    rows = min(stage.batch_rows, run.nnz - start)
+                    block = np.ndarray((3, rows), np.int32, slot)
+                    for i, out in enumerate(block[: len(arrays)]):
+                        arrays[i][start : start + rows].get(
+                            out=out, stream=stage.stream, blocking=True
+                        )
+                    tasks.append(host.submit(record, slot, sized, *block))
+                del run, cells, arrays  # The next batch takes their device memory.
+            for task in tasks:
+                task.result()
+        counts = sized.result()
+        stage.wait()
+    if counts.nnz and counts.data.min() == 0:
+        raise ValueError("observed cell/gene pairs changed between aggregation passes")
+    return counts
+
+
+def _aggregate_staged(plan, polygons, num_genes, num_cells, stream):
+    """Aggregate Parquet row groups that worker threads decode ahead of the GPU.
+
+    On the device, gene ids are given while reading, so the table is decoded
+    once, and at the end the columns are put in the order of the sorted names
+    of the genes that occur. :func:`_staged_host` counts a matrix that outgrows it.
+    """
+    import cupy as cp
+
+    coords = polygons.points_xy
+    queue = cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null
+
+    def count(x, y, codes):
+        """Count a batch on the device: a CSR run over the ids of its genes."""
+        xy = cp.empty((len(x), 2), coords.dtype)
+        _core.pack_xy(x, y, xy, stream)
+        # A run has a column for any id: on the device the genes are known at the end.
+        return _aggregate_one_batch(
+            xy, codes, polygons, _INT32_MAX, num_cells=num_cells, stream=stream
+        )
+
+    def on_device():
+        """Merge the runs of the batches on the device; return the matrix."""
+        runs = []
+        with _staging.Stage(plan, cp, names=_core.NameTable()) as stage:
+            for (x, y, codes), parts in stage.columns(_STAGED_BATCHES):
+                stage.gene_ids(codes, parts, codes)
+                runs.append(count(x, y, codes))
+                _fold(runs, stream)
+            _fold(runs, stream, every=True)
+            genes, rank = stage.genes()
+            if num_genes is not None and num_genes != len(genes):
+                raise ValueError("num_genes differs from the table's gene vocabulary")
+            arrays = runs[0].indptr, runs[0].indices, runs[0].data
+            _core.sort_csr_rows(*arrays, cp.asarray(rank), len(genes), stream)
+            hosts = [np.empty(a.shape, a.dtype) for a in arrays]
+            for device, host in zip(arrays, hosts, strict=True):
+                stage.download(device, host)
+            stage.wait()
+        return CSRMatrix(*hosts, (num_cells, len(genes)), genes)
+
+    with coords.device, queue:
+        host = partial(_staged_host, plan, count, num_genes, num_cells)
+        # Two batches give the host denser runs than one, for twice the room.
+        for step in (on_device, partial(host, 2), partial(host, 1)):
+            try:
+                return step()
+            except MemoryError as error:
+                error.__traceback__ = None  # Its frames hold the memory of the step.
+        raise MemoryError("insufficient memory for the count matrix of staged batches")
+
+
 def _count_records(csr):
     """Download bounded, already coalesced (cell, gene, count) triples."""
     ptr = csr.indptr.get()
@@ -302,6 +448,11 @@ def aggregate_to_cells(
     -----
     Batches are merged with exact integer arithmetic, so counts are never
     rounded.
+
+    Where the files allow, points in Parquet files with a text gene column,
+    also under one row filter or with x and y scaled, are decoded by row
+    group on worker threads, their gene ids from the dictionary codes of
+    each row group. A matrix that outgrows the device is summed in host memory.
     """
     import cupy as cp
 
@@ -316,6 +467,16 @@ def aggregate_to_cells(
 
         if frame and gene_column not in batches.columns:
             raise ValueError(f"points must contain gene column {gene_column!r}")
+        # Parquet-backed points are read by row group where a plan says how,
+        # into a matrix that the device can address.
+        cells = polygons.num_polygons if num_cells is None else num_cells
+        fits = type(cells) is int and polygons.num_polygons <= cells <= _INT32_MAX
+        plan = _points._row_groups(batches, gene_column) if fits else None
+        if plan is not None and plan.gene and plan.rows:
+            try:
+                return _aggregate_staged(plan, polygons, num_genes, cells, stream)
+            except (MemoryError, _staging.Unreadable):
+                pass  # The bounded batches below take little memory and any file.
         replay, names = _transcript_source(batches, gene_column, coords.dtype)
         if num_genes is not None and num_genes != len(names):
             raise ValueError("num_genes differs from the table's gene vocabulary")

@@ -80,7 +80,9 @@ def _gene_categories(series):
     import pandas as pd
 
     categorical = isinstance(series.dtype, pd.CategoricalDtype)
-    if categorical and getattr(series.cat, "known", True):
+    # Dask lists no category of an Arrow dictionary that lacks pandas metadata.
+    listed = categorical and len(series.dtype.categories)
+    if listed and getattr(series.cat, "known", True):
         return series.dtype.categories
     seen = {}
     for part in _partitions(series):
@@ -181,6 +183,46 @@ def _transcript_source(pts, gene_column, dtype):
     return batches, None if categories is None else [str(x) for x in categories]
 
 
+def _staged_transcripts(points, gene_column, cp, dtype):
+    """Load Parquet-backed points by row group into device arrays of their size.
+
+    Returns None where no plan says how, a batch finds no room on the device or
+    a row group does not decode: the frame is then read as before.
+    """
+    import numpy as np
+
+    from .. import _core
+    from ._points import _row_groups
+    from ._staging import Stage, Unreadable
+
+    floats = np.dtype(dtype) in (np.float32, np.float64)
+    plan = _row_groups(points, gene_column) if floats else None
+    if plan is None:
+        return None
+    start = 0
+    names = None
+    # Every read needs these arrays: a device without room for them says so here.
+    xy = cp.empty((sum(plan.rows), 2), dtype)
+    ids = cp.empty(len(xy), cp.int32) if plan.gene else None
+    try:
+        with Stage(plan, cp, names=_core.NameTable() if plan.gene else None) as stage:
+            for (x, y, *codes), parts in stage.columns():
+                stop = start + len(x)
+                # The device writes every row into its place in the result.
+                _core.pack_xy(x, y, xy[start:stop], stage.stream.ptr)
+                if codes:
+                    stage.gene_ids(codes[0], parts, ids[start:stop])
+                start = stop
+            if ids is not None:
+                names, rank = stage.genes()
+                # In place: a second array of the ids may not fit the device.
+                # A missing gene, -1, takes the entry appended for it.
+                cp.take(cp.asarray(np.append(rank, np.int32(-1))), ids, out=ids)
+    except (MemoryError, Unreadable):
+        return None
+    return Transcripts(xy, ids, names)
+
+
 def transcripts_from_spatialdata(
     sdata: Any,
     points_key: str,
@@ -207,6 +249,12 @@ def transcripts_from_spatialdata(
     Returns
     -------
     :class:`Transcripts`
+
+    Notes
+    -----
+    Where the files allow, points read from Parquet into ``float32`` or
+    ``float64`` are decoded by row group on worker threads, also under one row
+    filter or with scaled coordinates, where a gene column that is read is text.
     """
     cp = _require_cupy()
     if dtype is None:
@@ -214,6 +262,12 @@ def transcripts_from_spatialdata(
 
     pts = sdata[points_key]
     if hasattr(pts, "get_partition"):
+        # Parquet-backed points are read by row group where a plan says how:
+        # before Dask counts the rows, for which it computes a filtered frame once.
+        gene = gene_column if gene_column in pts.columns else None
+        staged = _staged_transcripts(pts, gene, cp, dtype)
+        if staged is not None:
+            return staged
         batches, names = _transcript_source(pts, gene_column, dtype)
         xy = cp.empty((len(pts["x"]), 2), dtype=dtype)
         ids = None if names is None else cp.empty(len(xy), dtype=cp.int32)
