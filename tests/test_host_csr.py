@@ -9,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -369,3 +370,90 @@ def test_host_plan_of_a_page_maps_no_room_for_a_huge_page():
     # that a huge page fits takes 2 MiB of the address space for each of them,
     # and as much memory where the system places the block for one.
     assert held < 500 * (256 << 10) and kept < 16 << 20
+
+
+def test_host_plan_concurrent_add_after_nnz():
+    cells, genes = 256, 2500
+    rng = np.random.default_rng(11)
+    rows = rng.integers(0, cells, 40_000, dtype=np.int32)
+    cols = rng.integers(0, genes, 40_000, dtype=np.int32)
+    plan = _core.HostCSRPlan(cells, genes)
+    plan.mark(rows, cols)
+    nnz = plan.nnz()
+    indptr = np.empty(cells + 1, np.int32)
+    indices = np.empty(nnz, np.int32)
+    plan.layout(indptr, indices)
+
+    parts = [
+        (np.ascontiguousarray(rows[i::8]), np.ascontiguousarray(cols[i::8]))
+        for i in range(8)
+    ]
+    locals_ = [np.zeros(nnz, np.int32) for _ in parts]
+    barrier = threading.Barrier(len(parts), timeout=30)
+
+    def worker(part, out):
+        barrier.wait()
+        plan.add(part[0], part[1], out)
+
+    with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+        futures = [
+            pool.submit(worker, part, out)
+            for part, out in zip(parts, locals_, strict=True)
+        ]
+        for fut in futures:
+            fut.result()
+    counts = np.sum(locals_, axis=0, dtype=np.int32)
+
+    expected = np.zeros(nnz, np.int32)
+    plan.add(rows, cols, expected)
+    np.testing.assert_array_equal(counts, expected)
+
+
+@pytest.mark.parametrize("indptr_dtype", [np.int32, np.int64])
+def test_host_plan_mark_csr_and_add_csr_match_mark_and_add(indptr_dtype):
+    cells, genes = 64, 3000
+    rng = np.random.default_rng(17)
+    batches = []
+    for _ in range(4):
+        sizes = rng.integers(0, 12, cells)
+        sizes[[0, 13, cells - 1]] = 0
+        indptr = np.cumsum([0, *sizes], dtype=indptr_dtype)
+        row_cols = [
+            np.sort(rng.choice(genes, int(s), replace=False)).astype(np.int32)
+            for s in sizes
+        ]
+        indices = np.concatenate(row_cols) if int(indptr[-1]) else np.empty(0, np.int32)
+        values = rng.integers(1, 7, int(indptr[-1]), dtype=np.int32)
+        batches.append((indptr, indices, values))
+
+    plan_csr = _core.HostCSRPlan(cells, genes)
+    plan_coo = _core.HostCSRPlan(cells, genes)
+    for indptr, indices, _ in batches:
+        plan_csr.mark_csr(indptr, indices)
+        row_ids = np.repeat(np.arange(cells, dtype=np.int32), np.diff(indptr))
+        plan_coo.mark(row_ids, indices)
+
+    nnz = plan_csr.nnz()
+    assert nnz == plan_coo.nnz()
+    ptr_csr, idx_csr = np.empty(cells + 1, np.int32), np.empty(nnz, np.int32)
+    ptr_coo, idx_coo = np.empty(cells + 1, np.int32), np.empty(nnz, np.int32)
+    plan_csr.layout(ptr_csr, idx_csr)
+    plan_coo.layout(ptr_coo, idx_coo)
+    np.testing.assert_array_equal(ptr_csr, ptr_coo)
+    np.testing.assert_array_equal(idx_csr, idx_coo)
+
+    data_csr = np.zeros(nnz, np.int32)
+    data_coo = np.zeros(nnz, np.int32)
+    for indptr, indices, values in batches:
+        plan_csr.add_csr(indptr, indices, data_csr, values)
+        row_ids = np.repeat(np.arange(cells, dtype=np.int32), np.diff(indptr))
+        plan_coo.add(row_ids, indices, data_coo, values)
+    np.testing.assert_array_equal(data_csr, data_coo)
+
+    ones_csr = np.zeros(nnz, np.int32)
+    ones_coo = np.zeros(nnz, np.int32)
+    for indptr, indices, _ in batches:
+        plan_csr.add_csr(indptr, indices, ones_csr)
+        row_ids = np.repeat(np.arange(cells, dtype=np.int32), np.diff(indptr))
+        plan_coo.add(row_ids, indices, ones_coo)
+    np.testing.assert_array_equal(ones_csr, ones_coo)

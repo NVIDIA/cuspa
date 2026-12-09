@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from .. import _core
-from .._memory import _collect_host
+from .._memory import _collect_host, _gpu_free_bytes
 from .._types import (
     Polygons,
     _array_device,
@@ -82,13 +82,14 @@ def _validate_query_arrays(
 
 
 def _workspace_bytes(cp):
-    free, _ = cp.cuda.runtime.memGetInfo()
-    pool = getattr(cp.cuda.get_allocator(), "__self__", None)
-    if isinstance(pool, cp.cuda.MemoryPool):
-        free += pool.free_bytes()
-        if limit := pool.get_limit():
-            free = min(free, limit - pool.used_bytes())
-    return min(_ASSIGN_WORK_BYTES, free // 2)
+    return min(_ASSIGN_WORK_BYTES, _gpu_free_bytes(cp) // 2)
+
+
+def _is_non_cupy_device(points: Any) -> bool:
+    mod = _array_mod(points)
+    if mod == "torch":
+        return True
+    return mod != "cupy" and hasattr(points, "__cuda_array_interface__")
 
 
 def _staged_plan(points, polygons):
@@ -130,6 +131,10 @@ def _assignment_batches(
     if rows < 1:
         raise MemoryError("insufficient GPU memory for an assignment batch")
     device_input = isinstance(points, cp.ndarray)
+    if not device_input and _is_non_cupy_device(points):
+        raise TypeError(
+            f"host assignment requires NumPy, CuPy, or tabular points; got {type(points)!r}"
+        )
     if device_input or isinstance(points, np.ndarray):
         rows = min(rows, max(1, len(_as_2d_xy(points))))
     with device, queue:
@@ -191,39 +196,65 @@ def _staged(plan, polygons, predicate, stream, out=None):
     """
     import cupy as cp
 
-    _predicate_flag(predicate)
+    edge_flag = _predicate_flag(predicate)
     _require_stream(stream)
     coords = polygons.points_xy
+    poly_xy = _as_2d_xy(coords)
     queue = cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null
     # A slot carries the labels of a batch back, or a page of its pairs.
     width = 4 if out is not None else 16
     with coords.device, queue, _staging.Stage(plan, cp, result_bytes=width) as stage:
-        xy = cp.empty((stage.batch_rows, 2), coords.dtype)
+        idx = polygons.ensure_index(stream=stream)
         # Labels, or the hits that counting the pairs has found already.
         work = cp.empty(stage.batch_rows, cp.int32 if out is not None else cp.int64)
         pairs = _staging.HostPairs(stage, sum(plan.rows)) if out is None else None
-        limit = stage.slot_bytes // 16
-        start = 0
-        for (x, y), _ in stage.columns():
-            n = len(x)
-            _core.pack_xy(x, y, xy[:n], stream)
-            if out is not None:
-                assign_points(
-                    xy[:n], polygons, predicate=predicate, out=work[:n], stream=stream
-                )
-                stage.download(work[:n], out[start : start + n])
-            else:
-                pages = _overlap_pages(
-                    xy[:n], polygons, predicate, stream, limit, at=start, masks=work[:n]
-                )
-                for page in pages:
-                    if len(page):
-                        pairs.append(page)
-                    # The next page takes the memory of this one.
-                    del page
-            start += n
-        stage.wait()
-        return pairs.finish() if out is None else out
+        try:
+            limit = stage.slot_bytes // 16
+            start = 0
+            for (x, y), _ in stage.columns():
+                n = len(x)
+                if out is not None:
+                    _core.assign_points_xy(
+                        x,
+                        y,
+                        idx.origin_x,
+                        idx.origin_y,
+                        idx.cell_size_x,
+                        idx.cell_size_y,
+                        idx.nx,
+                        idx.ny,
+                        idx.grid_offsets,
+                        idx.poly_ids,
+                        idx.aabbs,
+                        polygons.part_offsets,
+                        polygons.ring_offsets,
+                        poly_xy,
+                        work[:n],
+                        edge_flag,
+                        stream,
+                    )
+                    stage.download(work[:n], out[start : start + n])
+                else:
+                    pages = _overlap_pages(
+                        (x, y),
+                        polygons,
+                        predicate,
+                        stream,
+                        limit,
+                        at=start,
+                        masks=work[:n],
+                    )
+                    for page in pages:
+                        if len(page):
+                            pairs.append(page)
+                        # The next page takes the memory of this one.
+                        del page
+                start += n
+            stage.wait()
+            return pairs.finish() if out is None else out
+        finally:
+            if pairs is not None:
+                pairs.close()
 
 
 def assign_points(
@@ -276,6 +307,10 @@ def assign_points(
     if module not in ("cupy", "torch") or (
         out is not None and _array_mod(out) not in ("cupy", "torch")
     ):
+        if _is_non_cupy_device(points):
+            raise TypeError(
+                f"host output requires NumPy, CuPy, or tabular points; got {type(points)!r}"
+            )
         if out is not None and (
             _array_mod(out) in ("cupy", "torch")
             or getattr(out, "dtype", None) != np.int32
@@ -298,14 +333,13 @@ def assign_points(
             raise ValueError("out must not overlap input coordinates")
         plain = out is None or isinstance(out, np.ndarray)
         plan = _staged_plan(points, polygons) if plain else None
-        if plan is not None and (out is None or out.shape == (sum(plan.rows),)):
+        if plan is not None:
+            total = sum(plan.rows)
+            if out is not None and out.shape != (total,):
+                raise ValueError("out has the wrong shape")
             try:
-                # The labels reach ``out`` once all are known: a file may not decode.
-                labels = np.empty(sum(plan.rows), np.int32)
-                _staged(plan, polygons, predicate, stream, labels)
-                if out is not None:
-                    out[:] = labels
-                return labels if out is None else out
+                target = np.empty(total, np.int32) if out is None else out
+                return _staged(plan, polygons, predicate, stream, target)
             except (MemoryError, _staging.Unreadable):
                 pass  # The bounded batches below take little memory and any file.
         labels = _assignment_batches(
@@ -397,6 +431,10 @@ def overlap_pairs(
         except (RuntimeError, MemoryError) as exc:
             if module != "cupy" or not _oom(exc):
                 raise
+    elif _is_non_cupy_device(points):
+        raise TypeError(
+            f"points must be a CuPy, CUDA PyTorch, or host point source; got {type(points)!r}"
+        )
     plan = _staged_plan(points, polygons)
     if plan is not None:
         try:
@@ -408,11 +446,37 @@ def overlap_pairs(
 
 
 def _overlap_pages(points, polygons, predicate, stream, max_pairs, *, at=0, masks=None):
-    points_xy = _as_2d_xy(points)
     poly_xy = _as_2d_xy(polygons.points_xy)
     _require_stream(stream)
-    _validate_query_arrays(points_xy, polygons)
-    n = int(points_xy.shape[0])
+    soa = isinstance(points, tuple)
+    if soa:
+        px, py = points
+        mod = _require_array(px, "points_x", ndim=1, dtype=("float32", "float64"))
+        if mod != _array_mod(polygons.points_xy):
+            raise TypeError(
+                "points and polygon buffers must use the same array provider"
+            )
+        dev = _array_device(px)
+        if dev != _array_device(polygons.points_xy):
+            raise TypeError("points and polygon buffers must use the same CUDA device")
+        _require_array(
+            py, "points_y", ndim=1, dtype=_dtype_name(px), module=mod, device=dev
+        )
+        n = int(px.shape[0])
+        if int(py.shape[0]) != n:
+            raise ValueError("points_x and points_y must have the same length")
+        ref = px
+        point_args = (px, py)
+        count_fn = _core.overlap_count_and_scan_xy
+        emit_fn = _core.overlap_emit_xy
+    else:
+        points_xy = _as_2d_xy(points)
+        _validate_query_arrays(points_xy, polygons)
+        n = int(points_xy.shape[0])
+        ref = points_xy
+        point_args = (points_xy,)
+        count_fn = _core.overlap_count_and_scan
+        emit_fn = _core.overlap_emit
     if n > 2**31 - 1:
         raise OverflowError("overlap_pairs supports at most 2^31-1 input points")
 
@@ -420,9 +484,9 @@ def _overlap_pages(points, polygons, predicate, stream, max_pairs, *, at=0, mask
     edge_flag = _predicate_flag(predicate)
 
     # int64 offsets let the total pair count exceed 2^31-1.
-    offsets = _empty_like(points_xy, n + 1, "int64")
+    offsets = _empty_like(ref, n + 1, "int64")
     args = (
-        points_xy,
+        *point_args,
         idx.origin_x,
         idx.origin_y,
         idx.cell_size_x,
@@ -438,28 +502,31 @@ def _overlap_pages(points, polygons, predicate, stream, max_pairs, *, at=0, mask
         offsets,
     )
     # The hits recorded in masks while counting are not tested again.
-    count = int(_core.overlap_count_and_scan(*args, edge_flag, stream, masks))
-    limit = max_pairs or max(1, count)
+    count = int(count_fn(*args, edge_flag, stream, masks))
+    if count == 0:
+        if masks is None:
+            yield _empty_int32_like(ref, (0, 2))
+        return
+    limit = min(max_pairs, count) if max_pairs else count
     first = 0
-    while first < max(1, count):
+    while first < count:
         n_pairs = min(limit, count - first)
         try:
             if masks is None:
-                pairs = _empty_int32_like(points_xy, (n_pairs, 2))
+                pairs = _empty_int32_like(ref, (n_pairs, 2))
             else:
                 # A staged read numbers the points of the whole table. Its
                 # pages are of one size, so each takes the block of the last.
-                pairs = _empty_like(points_xy, (limit, 2), "int64")[:n_pairs]
+                pairs = _empty_like(ref, (min(limit, count), 2), "int64")[:n_pairs]
         except MemoryError:
             # A staged read leaves a device this full to the bounded batches.
             if max_pairs is None or n_pairs < 2 or masks is not None:
                 raise
             limit = n_pairs // 2
             continue
-        if count:
-            _core.overlap_emit(*args, pairs, edge_flag, stream, first, at, masks)
+        emit_fn(*args, pairs, edge_flag, stream, first, at, masks)
         yield pairs
-        first += max(1, n_pairs)
+        first += n_pairs
         del pairs
 
 
@@ -497,6 +564,10 @@ def _overlap_batches(
         points = _as_2d_xy(points)
         _validate_query_arrays(points, polygons)
         blocks = (points,)
+    elif _is_non_cupy_device(points):
+        raise TypeError(
+            f"streamed overlaps require NumPy, CuPy, or tabular points; got {type(points)!r}"
+        )
     else:
         blocks = host_points(points, rows=rows, dtype=coords.dtype)
     base = 0

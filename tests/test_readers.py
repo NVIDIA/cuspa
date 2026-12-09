@@ -706,7 +706,7 @@ def test_who_reads_the_points(files, monkeypatch, kind, how, step, etc):
 # result then: the bounded batches, or the row groups all the same. The counts
 # try host memory first, twice, which takes memory of the device too.
 HANDED, STAYED, GIVEN = [GAVE_UP, AS_BEFORE], [ROW_GROUPS], (*XY, "filled")
-ONCE, TWICE, LABELS = [HOST, *STAYED], [HOST, HOST, *STAYED], ("assign", "filled")
+ONCE, TWICE, LABELS = [HOST, *STAYED], [HOST, HOST, *STAYED], ("assign",)
 NO_ROOM, ANY, LOADER = [HANDED, [HOST, HOST, *HANDED]], (*GIVEN, "load32"), ("load32",)
 FAULTS = {
     "decode-first": ("decode", 0.0, ANY, [HANDED]),
@@ -776,3 +776,57 @@ def test_a_read_that_fails_changes_no_result(files, monkeypatch, kind, how, step
                 failed.seen.append(type(error).__name__)
         assert failed.met and failed.seen in outcomes, f"{name}: {failed.seen}"
         assert not failed.left, f"{name}: {failed.left} workers outlive their read"
+
+
+def test_collect_host_unknown_size_coerces_dtype_and_non_contiguous():
+    from cuspa._memory import _collect_host
+
+    a = np.arange(6, dtype=np.int64)[::2]  # non-C-contiguous + wrong dtype
+    b = np.array([[10, 20], [30, 40]], dtype=np.int32)[:, 1]  # non-contiguous
+    got = _collect_host([a, np.empty(0, np.int32), b], np.int32)
+    assert got.dtype == np.int32
+    np.testing.assert_array_equal(got, np.array([0, 2, 4, 20, 40], dtype=np.int32))
+
+
+def test_encode_null_dictionary_entries_map_to_minus_one():
+    from cuspa import _core
+    from cuspa.io import _staging
+
+    dictionary = pa.array(["A", None, "B"], type=pa.string())
+    indices = pa.array([0, 1, 2, None, 1], type=pa.int32())
+    chunked = pa.chunked_array([pa.DictionaryArray.from_arrays(indices, dictionary)])
+    names = _core.NameTable()
+    codes = np.empty(len(chunked), np.int32)
+    parts = _staging._encode(names, chunked, codes)
+    assert names.names() == ["A", "B"]
+    assert len(parts) == 1
+    lut = parts[0][1]
+    assert lut.tolist() == [0, -1, 1]
+    assert codes.tolist() == [0, 1, 2, -1, 1]
+
+
+def test_host_pairs_zero_pairs_closes_mmap():
+    from cuspa.io import _staging
+
+    class _DummyStage:
+        slot_bytes = 1024
+
+        def wait(self):
+            pass
+
+    pairs = _staging.HostPairs(_DummyStage(), 10)
+    mapping = pairs._map
+    assert not mapping.closed
+    out = pairs.finish()
+    assert out.shape == (0, 2) and out.dtype == np.int64
+    assert mapping.closed
+
+
+def test_host_points_accepts_pyarrow_table():
+    from cuspa.io._points import host_points
+
+    table = pa.table({"x": [1.0, 2.5, 3.0], "y": [4.0, 5.5, 6.0]})
+    blocks = list(host_points(table, rows=2, dtype=np.float32))
+    coords = np.concatenate(blocks, axis=0)
+    assert coords.dtype == np.float32
+    np.testing.assert_allclose(coords, [[1.0, 4.0], [2.5, 5.5], [3.0, 6.0]])

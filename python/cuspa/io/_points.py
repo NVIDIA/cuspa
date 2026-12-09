@@ -156,6 +156,9 @@ def _scan_fragments(fragments, columns, rows, *, dataset=None, dictionary=None):
         for fragment in fragments:
             schema = dataset.schema if dataset is not None else fragment.physical_schema
             row_groups = fragment.row_groups
+            if row_groups is None:
+                yield schema, fragment
+                continue
             if (
                 dictionary is not None
                 and fragment.filesystem is not None
@@ -262,10 +265,10 @@ def host_points(points, *, rows, dtype, buffers=None):
         batches = _dataset_batches(
             points, list(_point_columns(points.schema).values()), rows
         )
-    elif isinstance(points, np.ndarray) or hasattr(points, "columns"):
-        batches = (points,)
     elif hasattr(points, "to_batches"):
         batches = points.to_batches()
+    elif isinstance(points, np.ndarray) or hasattr(points, "columns"):
+        batches = (points,)
     else:
         batches = points
     for batch in batches:
@@ -473,16 +476,52 @@ def _row_masks(plan, keep, tested):
     import pyarrow as pa
     import pyarrow.dataset as ds
 
-    # Arrow reads the columns of the filter only.
-    columns = {"keep": keep} | {f"tested {name}": ds.field(name) for name in tested}
+    base_columns = {"keep": keep}
+
+    def _unchecked_tested(i):
+        """Return tested column names whose null-freeness is not proven by statistics."""
+        if not tested:
+            return ()
+        piece = plan.pieces[i]
+        meta = piece.metadata
+        rg_info = piece.row_groups
+        if meta is None or not rg_info or len(rg_info) != 1:
+            return tested
+        rg = meta.row_group(rg_info[0].id)
+        names = meta.schema.names
+        if len(names) != rg.num_columns:
+            return tested
+        name_to_idx = {}
+        for idx, col_name in enumerate(names):
+            name_to_idx[col_name] = None if col_name in name_to_idx else idx
+        need = []
+        for name in tested:
+            idx = name_to_idx.get(name)
+            if idx is None:
+                need.append(name)
+                continue
+            chunk = rg.column(idx)
+            if chunk.is_stats_set and chunk.statistics.has_null_count:
+                if chunk.statistics.null_count:
+                    raise TypeError("the row filter does not say which rows it keeps")
+            else:
+                need.append(name)
+        return need
 
     def mask(i):
         """The rows that row group ``i`` keeps."""
-        keep, *rest = plan.read(i, columns).columns
-        boolean = pa.types.is_boolean(keep.type) and len(keep) == plan.rows[i]
+        unchecked = _unchecked_tested(i)
+        if unchecked:
+            columns = base_columns | {
+                f"tested {name}": ds.field(name) for name in unchecked
+            }
+        else:
+            columns = base_columns
+        keep_col, *rest = plan.read(i, columns).columns
+        boolean = pa.types.is_boolean(keep_col.type) and len(keep_col) == plan.rows[i]
         if not boolean or any(column.null_count for column in rest):
             raise TypeError("the row filter does not say which rows it keeps")
-        return keep.combine_chunks()
+        return keep_col.combine_chunks()
 
     with ThreadPoolExecutor(max(1, pa.cpu_count())) as pool:
         masks = list(pool.map(mask, range(len(plan.rows))))

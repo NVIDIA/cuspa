@@ -188,3 +188,36 @@ def test_overlap_batches_dense_points_and_keeps_global_ids(monkeypatch, device_p
     )
     assert isinstance(result, np.ndarray) and result.dtype == np.int64
     np.testing.assert_array_equal(result, expected)
+
+
+def test_overlap_pages_masks_zero_and_single_match(monkeypatch):
+    from cuspa.tl import _assign
+
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    allocated = []
+    real_empty_like = _assign._empty_like
+
+    def track(ref, shape, dtype):
+        allocated.append((shape, dtype))
+        return real_empty_like(ref, shape, dtype)
+
+    monkeypatch.setattr(_assign, "_empty_like", track)
+
+    # Zero matches under masks must not allocate a (limit, 2) pair buffer.
+    outside = cp.asarray([[10.0, 10.0], [20.0, 20.0]], dtype=cp.float32)
+    masks = cp.empty(2, dtype=cp.int64)
+    pages = list(
+        _assign._overlap_pages(outside, polys, "contains", 0, 1000, masks=masks)
+    )
+    assert pages == []
+    assert all(not (isinstance(s, tuple) and len(s) == 2) for s, _ in allocated)
+
+    # Single match under masks must cap pair allocation to min(limit, count) == 1.
+    allocated.clear()
+    one_hit = cp.asarray([[0.0, 0.0], [20.0, 20.0]], dtype=cp.float32)
+    pages = list(
+        _assign._overlap_pages(one_hit, polys, "contains", 0, 1000, masks=masks)
+    )
+    assert len(pages) == 1 and pages[0].get().tolist() == [[0, 0]]
+    pair_shapes = [s for s, _ in allocated if isinstance(s, tuple)]
+    assert pair_shapes == [(1, 2)]

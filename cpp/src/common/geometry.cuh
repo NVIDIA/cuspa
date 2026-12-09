@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace cuspa {
 
@@ -29,13 +30,33 @@ __device__ __forceinline__ std::int64_t order_key(double value) {
   return bits >= 0 ? bits : -(bits & 0x7fffffffffffffffLL);
 }
 
+__device__ __forceinline__ bool is_nan_key(float k) {
+  return isnan(k);
+}
+
+// Finite doubles and +/-inf satisfy |order_key(v)| <= 0x7ff0000000000000LL;
+// any NaN lies strictly outside [-inf_key, +inf_key].
+__device__ __forceinline__ bool is_nan_key(std::int64_t k) {
+  return static_cast<std::uint64_t>(k) + 0x7ff0000000000000ULL > 0xffe0000000000000ULL;
+}
+
 // Whether (px, py) lies outside the closed box {minx, miny, maxx, maxy}.
 template <typename T>
 __device__ __forceinline__ bool outside_aabb(T const* aabb, T px, T py) {
-  auto const kx = order_key(px);
-  auto const ky = order_key(py);
-  return kx < order_key(aabb[0]) || kx > order_key(aabb[2]) || ky < order_key(aabb[1]) ||
-         ky > order_key(aabb[3]);
+  auto const kx   = order_key(px);
+  auto const ky   = order_key(py);
+  auto const minx = order_key(aabb[0]);
+  auto const miny = order_key(aabb[1]);
+  auto const maxx = order_key(aabb[2]);
+  auto const maxy = order_key(aabb[3]);
+  if constexpr (std::is_same_v<T, double>) {
+    if (is_nan_key(kx) || is_nan_key(ky) || is_nan_key(minx) || is_nan_key(miny) ||
+        is_nan_key(maxx) || is_nan_key(maxy))
+      return true;
+    return kx < minx || kx > maxx || ky < miny || ky > maxy;
+  } else {
+    return !(kx >= minx && kx <= maxx && ky >= miny && ky <= maxy);
+  }
 }
 
 // --- Exact orientation ------------------------------------------------------
@@ -131,7 +152,9 @@ __device__ inline bool is_point_in_polygon(T px,
                                            int edge_inclusive) {
   auto const kx = order_key(px);
   auto const ky = order_key(py);
-  bool inside   = false;
+  if (is_nan_key(kx) || is_nan_key(ky))
+    return false;
+  bool inside = false;
 
   for (std::int32_t r = 0; r < polygon_num_rings; ++r) {
     std::int32_t const ring_begin = ring_offsets[ring_begin_idx + r];
@@ -139,18 +162,25 @@ __device__ inline bool is_point_in_polygon(T px,
     if (ring_end - ring_begin < 2)
       continue;
 
-    T bx     = xy[2 * (ring_end - 1) + 0];
-    T by     = xy[2 * (ring_end - 1) + 1];
-    auto kbx = order_key(bx);
-    auto kby = order_key(by);
+    T bx       = xy[2 * (ring_end - 1) + 0];
+    T by       = xy[2 * (ring_end - 1) + 1];
+    auto kbx   = order_key(bx);
+    auto kby   = order_key(by);
+    bool b_nan = false;
+    if constexpr (std::is_same_v<T, double>)
+      b_nan = is_nan_key(kbx) || is_nan_key(kby);
 
     for (std::int64_t i = ring_begin; i < ring_end; ++i) {
       T const ax     = xy[2 * i + 0];
       T const ay     = xy[2 * i + 1];
       auto const kax = order_key(ax);
       auto const kay = order_key(ay);
+      bool a_nan     = false;
+      if constexpr (std::is_same_v<T, double>)
+        a_nan = is_nan_key(kax) || is_nan_key(kay);
 
-      if (ky >= (kay < kby ? kay : kby) && ky <= (kay < kby ? kby : kay)) {
+      bool const finite_edge = std::is_same_v<T, double> ? (!a_nan && !b_nan) : true;
+      if (finite_edge && ky >= (kay < kby ? kay : kby) && ky <= (kay < kby ? kby : kay)) {
         // Half-open in y, so a vertex on the ray counts for one of its edges.
         bool const crosses_line = (kay > ky) != (kby > ky);
         if (kx < (kax < kbx ? kax : kbx)) {
@@ -168,6 +198,8 @@ __device__ inline bool is_point_in_polygon(T px,
       by  = ay;
       kbx = kax;
       kby = kay;
+      if constexpr (std::is_same_v<T, double>)
+        b_nan = a_nan;
     }
   }
   return inside;

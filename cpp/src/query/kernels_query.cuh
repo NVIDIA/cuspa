@@ -15,10 +15,27 @@ namespace cuspa {
 
 constexpr int QUERY_BLOCK = 256;
 
-// --- Query kernel: point → cell_id assignment -------------------------------
+// --- Point accessors (AoS (N, 2) and SoA (x, y)) ----------------------------
 
 template <typename T>
-__global__ void assign_points_kernel(T const* points_xy,
+struct AoSPoints {
+  T const* xy;
+  __device__ __forceinline__ T x(std::int64_t i) const { return xy[2 * i + 0]; }
+  __device__ __forceinline__ T y(std::int64_t i) const { return xy[2 * i + 1]; }
+};
+
+template <typename SrcT, typename DstT>
+struct SoAPoints {
+  SrcT const* xs;
+  SrcT const* ys;
+  __device__ __forceinline__ DstT x(std::int64_t i) const { return static_cast<DstT>(xs[i]); }
+  __device__ __forceinline__ DstT y(std::int64_t i) const { return static_cast<DstT>(ys[i]); }
+};
+
+// --- Query kernel: point → cell_id assignment -------------------------------
+
+template <typename T, typename PointAccessor>
+__global__ void assign_points_kernel(PointAccessor points,
                                      std::int64_t num_points,
                                      T origin_x,
                                      T origin_y,
@@ -38,8 +55,8 @@ __global__ void assign_points_kernel(T const* points_xy,
   if (tid >= num_points)
     return;
 
-  T const px = points_xy[2 * tid + 0];
-  T const py = points_xy[2 * tid + 1];
+  T const px = points.x(tid);
+  T const py = points.y(tid);
 
   T const grid_x = (px - origin_x) * inv_cell_x;
   T const grid_y = (py - origin_y) * inv_cell_y;
@@ -74,8 +91,8 @@ __global__ void assign_points_kernel(T const* points_xy,
 // --- Overlap-pairs kernels: many-to-many (transcript, polygon) hits ---------
 //
 // Two passes using the same grid index:
-//   pass 1: count hits per point  → counts[N]
-//                                 → exclusive scan → offsets[N+1], K = offsets[N]
+//   pass 1: count hits per point  → offsets[1:]
+//                                 → in-place inclusive scan → offsets[N+1], K = offsets[N]
 //   pass 2: emit (point, polygon) pairs at offsets[tid]+slot into pairs[K,2]
 //
 // Pass 1 can also record which of a point's first 64 candidate polygons hit,
@@ -84,8 +101,8 @@ __global__ void assign_points_kernel(T const* points_xy,
 
 constexpr std::int32_t MASK_CANDIDATES = 64;
 
-template <typename T>
-__global__ void overlap_count_kernel(T const* points_xy,
+template <typename T, typename PointAccessor>
+__global__ void overlap_count_kernel(PointAccessor points,
                                      std::int64_t num_points,
                                      T origin_x,
                                      T origin_y,
@@ -106,8 +123,8 @@ __global__ void overlap_count_kernel(T const* points_xy,
   if (tid >= num_points)
     return;
 
-  T const px = points_xy[2 * tid + 0];
-  T const py = points_xy[2 * tid + 1];
+  T const px = points.x(tid);
+  T const py = points.y(tid);
 
   T const grid_x = (px - origin_x) * inv_cell_x;
   T const grid_y = (py - origin_y) * inv_cell_y;
@@ -147,8 +164,8 @@ __global__ void overlap_count_kernel(T const* points_xy,
 
 // `P` is the pair type: int32, or int64 with `point_base` added to each point
 // index so a batch can write its rows of a larger result.
-template <typename T, typename P>
-__global__ void overlap_emit_kernel(T const* points_xy,
+template <typename T, typename P, typename PointAccessor>
+__global__ void overlap_emit_kernel(PointAccessor points,
                                     std::int64_t num_points,
                                     T origin_x,
                                     T origin_y,
@@ -175,8 +192,8 @@ __global__ void overlap_emit_kernel(T const* points_xy,
       offsets[tid] - pair_start >= pair_count)
     return;
 
-  T const px = points_xy[2 * tid + 0];
-  T const py = points_xy[2 * tid + 1];
+  T const px = points.x(tid);
+  T const py = points.y(tid);
 
   T const grid_x = (px - origin_x) * inv_cell_x;
   T const grid_y = (py - origin_y) * inv_cell_y;
@@ -225,8 +242,8 @@ __global__ void overlap_emit_kernel(T const* points_xy,
   }
 }
 
-template <typename T>
-void run_assign_points(T const* points_xy,
+template <typename T, typename PointAccessor>
+void run_assign_points(PointAccessor points,
                        std::int64_t num_points,
                        T origin_x,
                        T origin_y,
@@ -246,29 +263,29 @@ void run_assign_points(T const* points_xy,
   if (num_points == 0)
     return;
   auto const grid = static_cast<unsigned>((num_points + QUERY_BLOCK - 1) / QUERY_BLOCK);
-  assign_points_kernel<T><<<grid, QUERY_BLOCK, 0, stream>>>(points_xy,
-                                                            num_points,
-                                                            origin_x,
-                                                            origin_y,
-                                                            inv_cell_x,
-                                                            inv_cell_y,
-                                                            nx,
-                                                            ny,
-                                                            grid_offsets,
-                                                            poly_ids,
-                                                            poly_aabbs,
-                                                            part_offsets,
-                                                            ring_offsets,
-                                                            poly_xy,
-                                                            edge_inclusive,
-                                                            out_cell_id);
+  assign_points_kernel<T, PointAccessor><<<grid, QUERY_BLOCK, 0, stream>>>(points,
+                                                                           num_points,
+                                                                           origin_x,
+                                                                           origin_y,
+                                                                           inv_cell_x,
+                                                                           inv_cell_y,
+                                                                           nx,
+                                                                           ny,
+                                                                           grid_offsets,
+                                                                           poly_ids,
+                                                                           poly_aabbs,
+                                                                           part_offsets,
+                                                                           ring_offsets,
+                                                                           poly_xy,
+                                                                           edge_inclusive,
+                                                                           out_cell_id);
   CS_CHECK(cudaGetLastError());
 }
 
-// Counts-and-scans: writes N counts, then scans into offsets[1:] (offsets[N] = K).
+// Counts-and-scans: writes N counts into offsets[1:], then scans in place (offsets[N] = K).
 // Returns K to the host.
-template <typename T>
-std::int64_t run_overlap_count_and_scan(T const* points_xy,
+template <typename T, typename PointAccessor>
+std::int64_t run_overlap_count_and_scan(PointAccessor points,
                                         std::int64_t num_points,
                                         T origin_x,
                                         T origin_y,
@@ -292,35 +309,33 @@ std::int64_t run_overlap_count_and_scan(T const* points_xy,
   }
   DeviceScratch scratch{stream};
 
-  DeviceBuffer<std::int64_t> d_counts{static_cast<std::size_t>(num_points), stream};
-
   auto const grid = static_cast<unsigned>((num_points + QUERY_BLOCK - 1) / QUERY_BLOCK);
-  overlap_count_kernel<T><<<grid, QUERY_BLOCK, 0, stream>>>(points_xy,
-                                                            num_points,
-                                                            origin_x,
-                                                            origin_y,
-                                                            inv_cell_x,
-                                                            inv_cell_y,
-                                                            nx,
-                                                            ny,
-                                                            grid_offsets,
-                                                            poly_ids,
-                                                            poly_aabbs,
-                                                            part_offsets,
-                                                            ring_offsets,
-                                                            poly_xy,
-                                                            edge_inclusive,
-                                                            d_counts.ptr,
-                                                            out_masks);
+  overlap_count_kernel<T, PointAccessor><<<grid, QUERY_BLOCK, 0, stream>>>(points,
+                                                                           num_points,
+                                                                           origin_x,
+                                                                           origin_y,
+                                                                           inv_cell_x,
+                                                                           inv_cell_y,
+                                                                           nx,
+                                                                           ny,
+                                                                           grid_offsets,
+                                                                           poly_ids,
+                                                                           poly_aabbs,
+                                                                           part_offsets,
+                                                                           ring_offsets,
+                                                                           poly_xy,
+                                                                           edge_inclusive,
+                                                                           out_offsets + 1,
+                                                                           out_masks);
   CS_CHECK(cudaGetLastError());
 
   std::size_t scan_bytes = 0;
-  // Scan N items so the item count fits int32 even at CUDA 12.2's input limit.
+  // Scan N items in place so the item count fits int32 even at CUDA 12.2's input limit.
   CS_CHECK(cub::DeviceScan::InclusiveSum(
-      nullptr, scan_bytes, d_counts.ptr, out_offsets + 1, num_points, stream));
+      nullptr, scan_bytes, out_offsets + 1, out_offsets + 1, num_points, stream));
   scratch.resize(scan_bytes);
   CS_CHECK(cub::DeviceScan::InclusiveSum(
-      scratch.ptr, scan_bytes, d_counts.ptr, out_offsets + 1, num_points, stream));
+      scratch.ptr, scan_bytes, out_offsets + 1, out_offsets + 1, num_points, stream));
 
   std::int64_t K_host = 0;
   CS_CHECK(cudaMemcpyAsync(
@@ -329,8 +344,8 @@ std::int64_t run_overlap_count_and_scan(T const* points_xy,
   return K_host;
 }
 
-template <typename T, typename P>
-void run_overlap_emit(T const* points_xy,
+template <typename T, typename P, typename PointAccessor>
+void run_overlap_emit(PointAccessor points,
                       std::int64_t num_points,
                       T origin_x,
                       T origin_y,
@@ -352,30 +367,30 @@ void run_overlap_emit(T const* points_xy,
                       std::int64_t point_base,
                       P* pairs_out,
                       cudaStream_t stream) {
-  if (num_points == 0)
+  if (num_points == 0 || pair_count == 0)
     return;
   auto const grid = static_cast<unsigned>((num_points + QUERY_BLOCK - 1) / QUERY_BLOCK);
-  overlap_emit_kernel<T, P><<<grid, QUERY_BLOCK, 0, stream>>>(points_xy,
-                                                              num_points,
-                                                              origin_x,
-                                                              origin_y,
-                                                              inv_cell_x,
-                                                              inv_cell_y,
-                                                              nx,
-                                                              ny,
-                                                              grid_offsets,
-                                                              poly_ids,
-                                                              poly_aabbs,
-                                                              part_offsets,
-                                                              ring_offsets,
-                                                              poly_xy,
-                                                              edge_inclusive,
-                                                              offsets,
-                                                              masks,
-                                                              pair_start,
-                                                              pair_count,
-                                                              point_base,
-                                                              pairs_out);
+  overlap_emit_kernel<T, P, PointAccessor><<<grid, QUERY_BLOCK, 0, stream>>>(points,
+                                                                             num_points,
+                                                                             origin_x,
+                                                                             origin_y,
+                                                                             inv_cell_x,
+                                                                             inv_cell_y,
+                                                                             nx,
+                                                                             ny,
+                                                                             grid_offsets,
+                                                                             poly_ids,
+                                                                             poly_aabbs,
+                                                                             part_offsets,
+                                                                             ring_offsets,
+                                                                             poly_xy,
+                                                                             edge_inclusive,
+                                                                             offsets,
+                                                                             masks,
+                                                                             pair_start,
+                                                                             pair_count,
+                                                                             point_base,
+                                                                             pairs_out);
   CS_CHECK(cudaGetLastError());
 }
 

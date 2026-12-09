@@ -509,3 +509,24 @@ def test_aggregate_arrow_dataset(tmp_path, fmt):
         assert csr.indptr.tolist() == [0, 2 if names else 0]
         assert csr.indices.tolist() == ([0, 1] if names else [])
         assert csr.data.tolist() == ([1, 2] if names else [])
+
+
+def test_aggregate_validates_num_genes_and_num_cells_upfront(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.dataset as ds
+
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    table = pa.table({"x": [0.0], "y": [0.0], "feature_name": ["A"]})
+    ds.write_dataset(table, tmp_path, format="parquet")
+    dataset = ds.dataset(tmp_path, format="parquet")
+
+    for bad_genes in (True, False, -1, 2**31, 1.5):
+        with pytest.raises(ValueError, match="num_genes"):
+            cs.tl.aggregate_to_cells(dataset, polys, num_genes=bad_genes)
+
+    with pytest.raises(TypeError, match="num_cells"):
+        cs.tl.aggregate_to_cells(dataset, polys, num_cells=True)
+    with pytest.raises(ValueError, match="num_cells"):
+        cs.tl.aggregate_to_cells(dataset, polys, num_cells=-1)
+    with pytest.raises(ValueError, match="num_cells"):
+        cs.tl.aggregate_to_cells(dataset, polys, num_cells=0)

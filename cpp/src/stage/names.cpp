@@ -229,11 +229,18 @@ public:
 
   // The names in id order.
   nb::list names() const {
-    std::shared_lock lock{mutex_};
+    std::vector<Name> entries;
+    std::vector<char> bytes;
+    {
+      nb::gil_scoped_release release;
+      std::shared_lock lock{mutex_};
+      entries = names_;
+      bytes   = bytes_;
+    }
     nb::list result;
-    for (auto const& entry : names_) {
-      auto const* bytes = entry.length ? bytes_.data() + entry.offset : "";
-      result.append(nb::str(bytes, entry.length));
+    for (auto const& entry : entries) {
+      auto const* ptr = entry.length ? bytes.data() + entry.offset : "";
+      result.append(nb::str(ptr, entry.length));
     }
     return result;
   }
@@ -253,7 +260,7 @@ void bind_name_table(nb::module_& m) {
            "out_ids"_a.noconvert(),
            "valid"_a.noconvert() = nb::none(),
            nb::call_guard<nb::gil_scoped_release>())
-      .def("__len__", &NameTable::size)
+      .def("__len__", &NameTable::size, nb::call_guard<nb::gil_scoped_release>())
       .def("names", &NameTable::names);
 }
 

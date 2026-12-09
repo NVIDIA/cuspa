@@ -15,6 +15,7 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -26,8 +27,9 @@ namespace cuspa {
 namespace {
 
 template <typename T>
-using Vector = nb::ndarray<nb::numpy, T, nb::device::cpu, nb::ndim<1>, nb::c_contig>;
-using Input  = Vector<std::int32_t const>;
+using Vector   = nb::ndarray<nb::numpy, T, nb::device::cpu, nb::ndim<1>, nb::c_contig>;
+using CpuArray = nb::ndarray<nb::numpy, nb::device::cpu, nb::ndim<1>, nb::c_contig>;
+using Input    = Vector<std::int32_t const>;
 
 // Only occupied pages have storage. Each set bit gets a permanent CSR offset
 // once nnz() has computed the prefix sums of the words in key order.
@@ -37,6 +39,7 @@ struct Page {
   std::uint16_t prefix[words]{};
   std::int64_t start{};
 };
+static_assert(Page::words == 32, "page bit shifts assume 32 64-bit words per page");
 
 // Blocks of memory mapped on their own and filled in order. They return to
 // the system when the plan that took them ends: the allocator of the process
@@ -108,6 +111,11 @@ public:
 };
 
 class HostCSRPlan {
+  struct OrderedPage {
+    std::int64_t id;
+    Page* page;
+  };
+
   std::int64_t cells_, genes_;
   // Negative until nnz() has placed every page. The bindings release the GIL,
   // so a caller on another thread may read it while nnz() runs.
@@ -117,70 +125,135 @@ class HostCSRPlan {
   // The pages are never freed one at a time, so they fill blocks in order.
   MappedBlocks blocks_;
   std::pmr::unordered_map<std::int64_t, Page> pages_{&blocks_};
-  std::vector<std::int64_t> order_;
-  std::vector<Page*> directory_;
+  std::pmr::vector<OrderedPage> order_{&blocks_};
+  std::pmr::vector<Page*> directory_{&blocks_};
+
+  void maybe_build_directory_locked() {
+    // A direct page lookup costs at most 16 pointers per occupied page.
+    // Map values keep their addresses when newly occupied pages trigger a rehash.
+    constexpr std::uint64_t page_bits = 64 * Page::words;
+    auto const total_keys = static_cast<std::uint64_t>(cells_) * static_cast<std::uint64_t>(genes_);
+    auto const possible   = total_keys ? (total_keys - 1) / page_bits + 1 : std::uint64_t{0};
+    if (directory_.empty() && possible && (possible - 1) / 16 < pages_.size()) {
+      directory_.resize(static_cast<std::size_t>(possible));
+      for (auto& [id, page] : pages_)
+        directory_[static_cast<std::size_t>(id)] = &page;
+    }
+  }
+
+  template <bool mark>
+  Page* lookup_page(std::int64_t id) {
+    Page* page = directory_.empty() ? nullptr : directory_[static_cast<std::size_t>(id)];
+    if (!page) {
+      if constexpr (mark) {
+        page = &pages_[id];
+        if (!directory_.empty())
+          directory_[static_cast<std::size_t>(id)] = page;
+      } else {
+        auto found = pages_.find(id);
+        if (found == pages_.end())
+          throw std::out_of_range("cell/gene pair missing from first pass");
+        page = &found->second;
+      }
+    }
+    return page;
+  }
+
+  template <bool mark, typename OutT, typename CountT>
+  static void touch_entry(
+      Page* page, std::uint64_t ukey, OutT* output, CountT const* counts, std::size_t index) {
+    auto const word = (ukey >> 6) & 31;
+    auto const mask = std::uint64_t{1} << (ukey & 63);
+    if constexpr (mark) {
+      page->bits[word] |= mask;
+    } else {
+      auto const bits = page->bits[word];
+      if (!(bits & mask))
+        throw std::out_of_range("cell/gene pair missing from first pass");
+      auto& value =
+          output[page->start + page->prefix[word] + __builtin_popcountll(bits & (mask - 1))];
+      auto const increment = counts ? static_cast<std::int64_t>(counts[index]) : std::int64_t{1};
+      if (increment < 0 || value < 0)
+        throw std::invalid_argument("counts must be non-negative");
+      if (increment > static_cast<std::int64_t>(std::numeric_limits<OutT>::max()) -
+                          static_cast<std::int64_t>(value))
+        throw std::overflow_error(sizeof(OutT) == 4 ? "cell/gene count exceeds int32"
+                                                    : "cell/gene count exceeds int64");
+      value = static_cast<OutT>(static_cast<std::int64_t>(value) + increment);
+    }
+  }
 
   template <bool mark>
   void visit(Input labels, Input genes, std::int32_t* output, std::int32_t const* counts) {
-    if (mark != (size_ < 0))
+    if (mark != (size_.load(std::memory_order_acquire) < 0))
       throw std::logic_error("mark must precede nnz() and add must follow it");
-    auto n = labels.shape(0);
+    auto const n = labels.shape(0);
     if (n != genes.shape(0))
       throw std::invalid_argument("labels and genes must have equal length");
-    // A direct page lookup costs at most 16 pointers per occupied page.
-    // Map values keep their addresses when newly occupied pages trigger a rehash.
-    constexpr std::size_t page_bits = 64 * Page::words;
-    auto possible = (static_cast<std::uint64_t>(cells_ * genes_) + page_bits - 1) / page_bits;
-    if (directory_.empty() && possible && (possible - 1) / 16 < pages_.size()) {
-      directory_.resize(possible);
-      for (auto& [id, page] : pages_)
-        directory_[id] = &page;
+    if constexpr (mark) {
+      maybe_build_directory_locked();
     }
     auto const* rows    = labels.data();
     auto const* columns = genes.data();
+    auto const ugenes   = static_cast<std::uint64_t>(genes_);
     std::int64_t last   = -1;
     Page* page          = nullptr;
     for (std::size_t i = 0; i < n; ++i) {
-      auto row = rows[i], col = columns[i];
+      auto const row = rows[i], col = columns[i];
       if (col >= genes_)
         throw std::invalid_argument("gene_ids contains a value outside num_genes");
       if (row < -1 || row >= cells_)
         throw std::invalid_argument("cell ID outside matrix shape");
       if (row == -1 || col < 0)
         continue;
-      auto key = row * genes_ + col, id = key / (64 * Page::words);
+      auto const ukey = static_cast<std::uint64_t>(row) * ugenes + static_cast<std::uint64_t>(col);
+      auto const id   = static_cast<std::int64_t>(ukey >> 11);
       if (id != last) {
-        page = directory_.empty() ? nullptr : directory_[id];
-        if (!page) {
-          if constexpr (mark) {
-            page = &pages_[id];
-            if (!directory_.empty())
-              directory_[id] = page;
-          } else {
-            auto found = pages_.find(id);
-            if (found == pages_.end())
-              throw std::out_of_range("cell/gene pair missing from first pass");
-            page = &found->second;
-          }
-        }
+        page = lookup_page<mark>(id);
         last = id;
       }
-      auto word = (key / 64) % Page::words;
-      auto mask = std::uint64_t{1} << (key % 64);
-      if constexpr (mark) {
-        page->bits[word] |= mask;
-      } else {
-        auto bits = page->bits[word];
-        if (!(bits & mask))
-          throw std::out_of_range("cell/gene pair missing from first pass");
-        auto& value =
-            output[page->start + page->prefix[word] + __builtin_popcountll(bits & (mask - 1))];
-        auto increment = counts ? counts[i] : 1;
-        if (increment < 0 || value < 0)
-          throw std::invalid_argument("counts must be non-negative");
-        if (value > std::numeric_limits<std::int32_t>::max() - increment)
-          throw std::overflow_error("cell/gene count exceeds int32");
-        value += increment;
+      touch_entry<mark>(page, ukey, output, counts, i);
+    }
+  }
+
+  template <bool mark, typename IndPtrT, typename OutT, typename CountT>
+  void visit_csr(IndPtrT const* indptr,
+                 std::int32_t const* columns,
+                 std::size_t nnz,
+                 OutT* output,
+                 CountT const* counts) {
+    if (mark != (size_.load(std::memory_order_acquire) < 0))
+      throw std::logic_error("mark must precede nnz() and add must follow it");
+    if constexpr (mark) {
+      maybe_build_directory_locked();
+    }
+    if (static_cast<std::int64_t>(indptr[0]) < 0 ||
+        static_cast<std::int64_t>(indptr[cells_]) > static_cast<std::int64_t>(nnz))
+      throw std::invalid_argument("CSR indptr out of range");
+    auto const ugenes = static_cast<std::uint64_t>(genes_);
+    std::int64_t last = -1;
+    Page* page        = nullptr;
+    for (std::int64_t cell = 0; cell < cells_; ++cell) {
+      auto const beg = static_cast<std::int64_t>(indptr[cell]);
+      auto const end = static_cast<std::int64_t>(indptr[cell + 1]);
+      if (beg < 0 || end < beg || end > static_cast<std::int64_t>(nnz))
+        throw std::invalid_argument("CSR indptr must be non-decreasing and within indices");
+      if (beg == end)
+        continue;
+      auto const row_base = static_cast<std::uint64_t>(cell) * ugenes;
+      for (std::int64_t p = beg; p < end; ++p) {
+        auto const col = columns[p];
+        if (col >= genes_)
+          throw std::invalid_argument("gene_ids contains a value outside num_genes");
+        if (col < 0)
+          continue;
+        auto const ukey = row_base + static_cast<std::uint64_t>(col);
+        auto const id   = static_cast<std::int64_t>(ukey >> 11);
+        if (id != last) {
+          page = lookup_page<mark>(id);
+          last = id;
+        }
+        touch_entry<mark>(page, ukey, output, counts, static_cast<std::size_t>(p));
       }
     }
   }
@@ -196,44 +269,74 @@ public:
     std::lock_guard<std::mutex> lock(sizing_);
     visit<true>(labels, genes, nullptr, nullptr);
   }
+  void mark_csr(CpuArray indptr, Input indices) {
+    if (indptr.shape(0) != static_cast<std::size_t>(cells_) + 1)
+      throw std::invalid_argument("indptr must have length cells + 1");
+    std::lock_guard<std::mutex> lock(sizing_);
+    if (indptr.dtype() == nb::dtype<std::int32_t>()) {
+      visit_csr<true, std::int32_t, std::int32_t, std::int32_t>(
+          static_cast<std::int32_t const*>(indptr.data()),
+          indices.data(),
+          indices.shape(0),
+          nullptr,
+          nullptr);
+    } else if (indptr.dtype() == nb::dtype<std::int64_t>()) {
+      visit_csr<true, std::int64_t, std::int32_t, std::int32_t>(
+          static_cast<std::int64_t const*>(indptr.data()),
+          indices.data(),
+          indices.shape(0),
+          nullptr,
+          nullptr);
+    } else {
+      throw std::invalid_argument("indptr must be int32 or int64");
+    }
+  }
   std::int64_t nnz() {
     // A second caller waits for the size instead of sorting the same order.
     std::lock_guard<std::mutex> lock(sizing_);
-    if (size_ >= 0)
-      return size_;
-    order_.reserve(pages_.size());
-    for (auto const& item : pages_)
-      order_.push_back(item.first);
-    std::sort(order_.begin(), order_.end());
+    auto const cached = size_.load(std::memory_order_acquire);
+    if (cached >= 0)
+      return cached;
+    std::pmr::vector<OrderedPage> ordered(order_.get_allocator());
+    ordered.reserve(pages_.size());
+    for (auto& [id, page] : pages_)
+      ordered.push_back({id, &page});
+    std::sort(ordered.begin(), ordered.end(), [](OrderedPage const& a, OrderedPage const& b) {
+      return a.id < b.id;
+    });
     std::int64_t size = 0;
-    for (auto id : order_) {
-      auto& page = pages_.at(id);
+    for (auto const& entry : ordered) {
+      auto& page = *entry.page;
       page.start = size;
       for (int w = 0; w < Page::words; ++w) {
         page.prefix[w] = static_cast<std::uint16_t>(size - page.start);
         size += __builtin_popcountll(page.bits[w]);
       }
     }
+    maybe_build_directory_locked();
+    order_ = std::move(ordered);
     // layout() and add() take the plan from here on, and mark() no longer does.
-    size_ = size;
+    size_.store(size, std::memory_order_release);
     return size;
   }
   template <typename I>
   void layout(Vector<I> indptr, Vector<I> indices) {
-    if (size_ < 0 || indptr.size() != static_cast<std::size_t>(cells_) + 1 ||
-        indices.size() != static_cast<std::size_t>(size_))
+    auto const total = size_.load(std::memory_order_acquire);
+    if (total < 0 || indptr.size() != static_cast<std::size_t>(cells_) + 1 ||
+        indices.size() != static_cast<std::size_t>(total))
       throw std::invalid_argument("layout needs buffers sized from nnz() and matrix shape");
-    if (size_ > std::numeric_limits<I>::max())
+    if (total > std::numeric_limits<I>::max())
       throw std::overflow_error("CSR offsets need int64");
     std::int64_t row = 0, base = 0, pos = 0;
     auto* offsets = indptr.data();
     auto* cols    = indices.data();
     offsets[0]    = 0;
-    for (auto id : order_) {
-      auto const& page = pages_.at(id);
+    for (auto const& entry : order_) {
+      auto const id    = entry.id;
+      auto const& page = *entry.page;
       for (int w = 0; w < Page::words; ++w) {
         for (auto bits = page.bits[w]; bits; bits &= bits - 1) {
-          auto key = (id * Page::words + w) * 64 + __builtin_ctzll(bits);
+          auto const key = ((id << 5) | w) * 64 + __builtin_ctzll(bits);
           while (key - base >= genes_) {
             offsets[++row] = static_cast<I>(pos);
             base += genes_;
@@ -245,10 +348,57 @@ public:
     std::fill(offsets + row + 1, offsets + indptr.size(), static_cast<I>(pos));
   }
   void add(Input labels, Input genes, Vector<std::int32_t> output, std::optional<Input> counts) {
-    if (size_ < 0 || output.size() != static_cast<std::size_t>(size_) ||
+    auto const total = size_.load(std::memory_order_acquire);
+    if (total < 0 || output.size() != static_cast<std::size_t>(total) ||
         (counts && counts->size() != labels.size()))
       throw std::invalid_argument("output must have nnz() entries and counts must match labels");
     visit<false>(labels, genes, output.data(), counts ? counts->data() : nullptr);
+  }
+  void add_csr(CpuArray indptr, Input indices, CpuArray output, std::optional<CpuArray> counts) {
+    auto const total = size_.load(std::memory_order_acquire);
+    if (total < 0 || output.shape(0) != static_cast<std::size_t>(total) ||
+        indptr.shape(0) != static_cast<std::size_t>(cells_) + 1 ||
+        (counts && counts->shape(0) != indices.shape(0)))
+      throw std::invalid_argument(
+          "output must have nnz() entries, indptr cells + 1, and counts must match indices");
+    auto dispatch_counts = [&](auto const* ip, auto* out_ptr) {
+      using IndPtrT = std::remove_const_t<std::remove_pointer_t<decltype(ip)>>;
+      using OutT    = std::remove_pointer_t<decltype(out_ptr)>;
+      if (!counts) {
+        visit_csr<false, IndPtrT, OutT, std::int32_t>(
+            ip, indices.data(), indices.shape(0), out_ptr, nullptr);
+      } else if (counts->dtype() == nb::dtype<std::int32_t>()) {
+        visit_csr<false, IndPtrT, OutT, std::int32_t>(
+            ip,
+            indices.data(),
+            indices.shape(0),
+            out_ptr,
+            static_cast<std::int32_t const*>(counts->data()));
+      } else if (counts->dtype() == nb::dtype<std::int64_t>()) {
+        visit_csr<false, IndPtrT, OutT, std::int64_t>(
+            ip,
+            indices.data(),
+            indices.shape(0),
+            out_ptr,
+            static_cast<std::int64_t const*>(counts->data()));
+      } else {
+        throw std::invalid_argument("counts must be int32 or int64");
+      }
+    };
+    auto dispatch_out = [&](auto const* ip) {
+      if (output.dtype() == nb::dtype<std::int32_t>())
+        dispatch_counts(ip, static_cast<std::int32_t*>(output.data()));
+      else if (output.dtype() == nb::dtype<std::int64_t>())
+        dispatch_counts(ip, static_cast<std::int64_t*>(output.data()));
+      else
+        throw std::invalid_argument("output must be int32 or int64");
+    };
+    if (indptr.dtype() == nb::dtype<std::int32_t>())
+      dispatch_out(static_cast<std::int32_t const*>(indptr.data()));
+    else if (indptr.dtype() == nb::dtype<std::int64_t>())
+      dispatch_out(static_cast<std::int64_t const*>(indptr.data()));
+    else
+      throw std::invalid_argument("indptr must be int32 or int64");
   }
 };
 
@@ -263,6 +413,11 @@ void bind_host_plan(nb::module_& m) {
            &HostCSRPlan::mark,
            "labels"_a.noconvert(),
            "genes"_a.noconvert(),
+           nb::call_guard<nb::gil_scoped_release>())
+      .def("mark_csr",
+           &HostCSRPlan::mark_csr,
+           "indptr"_a.noconvert(),
+           "indices"_a.noconvert(),
            nb::call_guard<nb::gil_scoped_release>())
       // Sizing and laying out a large matrix takes as long as a pass over it.
       .def("nnz", &HostCSRPlan::nnz, nb::call_guard<nb::gil_scoped_release>())
@@ -280,6 +435,13 @@ void bind_host_plan(nb::module_& m) {
            &HostCSRPlan::add,
            "labels"_a.noconvert(),
            "genes"_a.noconvert(),
+           "out_data"_a.noconvert(),
+           "counts"_a.noconvert() = nb::none(),
+           nb::call_guard<nb::gil_scoped_release>())
+      .def("add_csr",
+           &HostCSRPlan::add_csr,
+           "indptr"_a.noconvert(),
+           "indices"_a.noconvert(),
            "out_data"_a.noconvert(),
            "counts"_a.noconvert() = nb::none(),
            nb::call_guard<nb::gil_scoped_release>());

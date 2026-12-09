@@ -20,8 +20,12 @@ void* allocate_scratch(std::size_t bytes, cudaStream_t stream) {
   auto err  = cudaMallocAsync(&ptr, bytes, stream);
   if (err == cudaErrorMemoryAllocation) {
     (void)cudaGetLastError();
-    nb::gil_scoped_acquire guard;
-    nb::module_::import_("cuspa._memory").attr("release_cached_blocks")();
+    {
+      nb::gil_scoped_acquire guard;
+      try {
+        nb::module_::import_("cuspa._memory").attr("release_cached_blocks")();
+      } catch (const nb::python_error&) {}
+    }
     err = cudaMallocAsync(&ptr, bytes, stream);
   }
   CS_CHECK(err);

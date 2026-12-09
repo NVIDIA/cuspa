@@ -264,7 +264,11 @@ def transcripts_from_spatialdata(
     if hasattr(pts, "get_partition"):
         # Parquet-backed points are read by row group where a plan says how:
         # before Dask counts the rows, for which it computes a filtered frame once.
-        gene = gene_column if gene_column in pts.columns else None
+        gene = (
+            gene_column
+            if gene_column is not None and gene_column in pts.columns
+            else None
+        )
         staged = _staged_transcripts(pts, gene, cp, dtype)
         if staged is not None:
             return staged
@@ -274,6 +278,10 @@ def transcripts_from_spatialdata(
         stop = 0
         for coords, codes in batches():
             start, stop = stop, stop + len(coords)
+            if stop > len(xy):
+                raise ValueError(
+                    "number of points changed while reading the points frame"
+                )
             xy[start:stop].set(coords)
             if ids is not None:
                 ids[start:stop].set(codes)

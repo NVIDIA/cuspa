@@ -77,6 +77,7 @@ void map_codes_entry(DeviceArray<Device> codes,
                 static_cast<std::int32_t const*>(segment_luts.data()),
                 _checked_int32_size(segment_rows.shape(0) - 1, "segments"),
                 static_cast<std::int32_t const*>(lut.data()),
+                _checked_int32_size(lut.shape(0), "lut"),
                 _checked_int32_size(seen.shape(0), "seen"),
                 static_cast<std::int32_t*>(out_ids.data()),
                 static_cast<std::uint8_t*>(seen.data()),
@@ -108,13 +109,23 @@ void sort_csr_rows_entry(DeviceArray<Device> indptr,
   if (group_entries < 1)
     throw std::invalid_argument("group_entries must be positive");
 
-  auto const num_rows = _checked_int32_size(indptr.shape(0) - 1, "num_rows");
-  auto const stream   = reinterpret_cast<cudaStream_t>(stream_handle);
-  auto* counts        = static_cast<std::int32_t*>(data.data());
-  auto const* ranks   = static_cast<std::int32_t const*>(rank.data());
-  auto const run      = [&](auto const* offsets, auto* columns) {
-    run_sort_csr_rows(
-        offsets, columns, counts, num_rows, ranks, num_columns, group_entries, stream);
+  auto const num_rows  = _checked_int32_size(indptr.shape(0) - 1, "num_rows");
+  auto const rank_len  = _checked_int32_size(rank.shape(0), "rank");
+  auto const nnz_total = static_cast<std::int64_t>(indices.shape(0));
+  auto const stream    = reinterpret_cast<cudaStream_t>(stream_handle);
+  auto* counts         = static_cast<std::int32_t*>(data.data());
+  auto const* ranks    = static_cast<std::int32_t const*>(rank.data());
+  auto const run       = [&](auto const* offsets, auto* columns) {
+    run_sort_csr_rows(offsets,
+                      columns,
+                      counts,
+                      nnz_total,
+                      num_rows,
+                      ranks,
+                      rank_len,
+                      num_columns,
+                      group_entries,
+                      stream);
   };
   if (indptr.dtype() == nb::dtype<std::int32_t>())
     run(static_cast<std::int32_t const*>(indptr.data()),

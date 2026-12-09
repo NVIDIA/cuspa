@@ -475,3 +475,66 @@ def test_float64_orientation_is_exact_where_products_round(predicate):
     assert np.array_equal(labels == 0, inside)
     pairs = cs.tl.overlap_pairs(device, polys, predicate=predicate).get()
     assert pairs.tolist() == [[i, 0] for i in np.flatnonzero(inside)]
+
+
+@pytest.mark.parametrize("predicate", ["contains", "intersects"])
+def test_float64_nan_coordinates_never_match(predicate):
+    sq = cp.asarray([[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]], dtype=cp.float64)
+    polys = cs.Polygons(
+        cp.asarray([0, 1], dtype=cp.int32), cp.asarray([0, 5], dtype=cp.int32), sq
+    )
+    pts = cp.asarray(
+        [[np.nan, 0.0], [0.0, np.nan], [np.nan, np.nan], [0.0, 0.0]],
+        dtype=cp.float64,
+    )
+    labels = cs.tl.assign_points(pts, polys, predicate=predicate).get()
+    assert labels.tolist() == [-1, -1, -1, 0]
+    pairs = cs.tl.overlap_pairs(pts, polys, predicate=predicate).get()
+    assert pairs.tolist() == [[3, 0]]
+
+    # A polygon with a NaN vertex must not fabricate phantom crossings even if
+    # the raw kernel is called directly without Polygons.validate().
+    index = polys.ensure_index()
+    bad_xy = sq.copy()
+    bad_xy[1, 0] = cp.nan
+    out = cp.empty(len(pts), dtype=cp.int32)
+    from cuspa import _core
+
+    pred_code = 1 if predicate == "intersects" else 0
+    _core.assign_points(
+        pts,
+        index.origin_x,
+        index.origin_y,
+        index.cell_size_x,
+        index.cell_size_y,
+        index.nx,
+        index.ny,
+        index.grid_offsets,
+        index.poly_ids,
+        index.aabbs,
+        polys.part_offsets,
+        polys.ring_offsets,
+        bad_xy,
+        out,
+        pred_code,
+        0,
+    )
+    assert out[:3].get().tolist() == [-1, -1, -1]
+
+
+def test_assign_points_staged_out_in_place_and_eager_shape_check(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.dataset as ds
+
+    table = pa.table({"x": [0.0, 5.0, 0.25], "y": [0.0, 5.0, -0.25]})
+    ds.write_dataset(table, tmp_path, format="parquet")
+    dataset = ds.dataset(tmp_path, format="parquet")
+    polys = _polys_from_squares([_square(0, 0, 1)])
+
+    with pytest.raises(ValueError, match="wrong shape"):
+        cs.tl.assign_points(dataset, polys, out=np.empty(2, np.int32))
+
+    out = np.full(3, -9, np.int32)
+    got = cs.tl.assign_points(dataset, polys, out=out)
+    assert got is out
+    assert out.tolist() == [0, -1, 0]

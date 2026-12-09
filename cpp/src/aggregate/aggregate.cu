@@ -44,7 +44,7 @@ std::int64_t aggregate_to_cells_entry(DeviceArray<Device> cell_ids,
   if (num_cells < 0 || num_genes < 0) {
     throw std::invalid_argument("num_cells and num_genes must be non-negative");
   }
-  if (static_cast<std::int64_t>(out_indptr.shape(0)) != num_cells + 1) {
+  if (static_cast<std::int64_t>(out_indptr.shape(0)) != static_cast<std::int64_t>(num_cells) + 1) {
     throw std::invalid_argument("out_indptr must have length num_cells + 1");
   }
   if (static_cast<std::int64_t>(out_indices_scratch.shape(0)) < N ||

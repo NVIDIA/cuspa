@@ -30,9 +30,23 @@ def _collect_host(chunks, dtype, tail=(), *, size=None, out=None):
 
     buffer = bytearray()
     for block in chunks:
-        if len(block):
-            buffer.extend(memoryview(block).cast("B"))
+        arr = np.ascontiguousarray(block, dtype=dtype)
+        if arr.ndim != 1 + len(tail) or arr.shape[1:] != tail:
+            raise ValueError("chunk has the wrong shape")
+        if len(arr):
+            buffer.extend(memoryview(arr).cast("B"))
     return np.frombuffer(buffer, dtype=dtype).reshape(-1, *tail)
+
+
+def _gpu_free_bytes(cp) -> int:
+    """Estimate available GPU memory, accounting for an active CuPy MemoryPool."""
+    free, _ = cp.cuda.runtime.memGetInfo()
+    pool = getattr(cp.cuda.get_allocator(), "__self__", None)
+    if isinstance(pool, cp.cuda.MemoryPool):
+        free += pool.free_bytes()
+        if limit := pool.get_limit():
+            free = min(free, max(0, limit - pool.used_bytes()))
+    return max(0, int(free))
 
 
 def release_cached_blocks() -> None:
