@@ -107,8 +107,9 @@ operators together. A test is one of:
   `float` that the type of the column holds exactly. A float32 column holds
   `20` and `20.5`, and does not hold `20.3`. A 64-bit integer column takes an
   `int`;
-- `isin` with a list, tuple, set or array of strings, or `str.startswith` with
-  one string, on a text column of Dask's `string` dtype.
+- `==` or `!=` with a string, `isin` with a list, tuple, set or array of
+  strings, or (for pandas `StringDtype`) `str.startswith` with one string, on a
+  text column.
 
 The number and boolean columns of a mask hold no missing values. cuSpa
 evaluates the mask first, on the columns that it tests, and then reads the row
@@ -155,13 +156,13 @@ at a time, which is slower. The common cases, and what to write instead:
   it needs.
 - A mask that is applied in another way, such as `points.loc[mask]` or
   `points.query(...)`. Write `points[mask]`.
-- A test that the list above lacks, such as a comparison of text or of two
-  columns, `isna`, `str.contains`, `isin` of numbers, or a comparison with a
-  NumPy number. Write `isin([name])` for `== name`, pass `value.item()` for a
-  NumPy number, or filter the Arrow dataset.
+- A test that the list above lacks, such as an ordering comparison of text or a
+  comparison of two columns, `isna`, `str.contains`, `isin` of numbers, or a
+  comparison with a NumPy number. Pass `value.item()` for a NumPy number, or
+  filter the Arrow dataset.
 - A coordinate that is computed in another way, such as a division, an offset
-  or a NumPy factor, and any scaled coordinate where numexpr is installed and
-  pandas uses it (`compute.use_numexpr`).
+  or a NumPy factor, and scaled `float32` coordinates where numexpr is
+  installed and pandas uses it (`compute.use_numexpr`).
 - A frame that is read with `filters=` or a `dtype_backend`, a dataset with
   partition keys or reading options of its own, a dataset made from a
   `_metadata` file when a gene column is read, and an `out=` of

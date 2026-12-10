@@ -77,7 +77,7 @@ def test_live_parquet_coordinates_follow_frame_order_and_edits(tmp_path):
 
 
 def test_pointsmodel_parquet_aliases_and_row_groups(tmp_path):
-    from cuspa.io._points import _parquet_scan
+    from cuspa.io._points import _parquet_source, _row_groups
 
     path = tmp_path / "transcripts.parquet"
     data = pd.DataFrame(
@@ -94,39 +94,31 @@ def test_pointsmodel_parquet_aliases_and_row_groups(tmp_path):
     points = sd.models.PointsModel.parse(
         raw, coordinates={"x": "x_location", "y": "y_location"}, sort=False
     )
-    scan = _parquet_scan(points, dictionary="gene")
-    assert scan is not None
+    src = _parquet_source(points, dictionary="gene")
+    assert src is not None
+    assert src.aliases == {"x": "x_location", "y": "y_location"}
+    plan = _row_groups(points, "gene")
+    assert plan is not None
     for _ in range(2):
-        xy, genes = zip(
-            *[
-                (np.column_stack((b["x"], b["y"])), b["gene"].to_pylist())
-                for b in scan(["x", "y", "gene"], 2)
-            ],
-            strict=True,
-        )
-        np.testing.assert_array_equal(
-            np.concatenate(xy), data[["x_location", "y_location"]]
-        )
-        assert [g for batch in genes for g in batch] == [
-            "b",
-            None,
-            "c",
-            "b",
-            "a",
-            "b",
-            "c",
-        ]
-    assert _parquet_scan(points.assign(x=points.x + 1), dictionary="gene") is None
+        tables = [plan.read(i) for i in range(len(plan.pieces))]
+        xy = np.concatenate([np.column_stack((t["x"], t["y"])) for t in tables], axis=0)
+        genes = [g for t in tables for g in t["gene"].to_pylist()]
+        np.testing.assert_array_equal(xy, data[["x_location", "y_location"]])
+        assert genes == ["b", None, "c", "b", "a", "b", "c"]
+    assert _parquet_source(points.assign(x=points.x + 1), dictionary="gene") is None
+    assert _row_groups(points.assign(x=points.x + 1), "gene") is None
     assert (
-        _parquet_scan(points.assign(gene=raw.gene.str.upper()), dictionary="gene")
+        _parquet_source(points.assign(gene=raw.gene.str.upper()), dictionary="gene")
         is None
     )
+    assert _row_groups(points.assign(gene=raw.gene.str.upper()), "gene") is None
     coords = sd.models.PointsModel.parse(
         dd.read_parquet(path, columns=["x_location", "y_location"]),
         coordinates={"x": "x_location", "y": "y_location"},
         sort=False,
     )
-    assert _parquet_scan(coords) is not None
+    assert _parquet_source(coords) is not None
+    assert _row_groups(coords) is not None
 
 
 @pytest.mark.parametrize("all_missing", [False, True])
@@ -152,8 +144,9 @@ def test_live_parquet_transcripts_preserve_gene_codes_and_edits(tmp_path, all_mi
 
 def test_arrow_vocabulary_contains_only_observed_values():
     import pyarrow as pa
+    import pyarrow.dataset as ds
 
-    from cuspa.io._spatialdata import _arrow_transcripts
+    from cuspa.io._spatialdata import _transcript_source
 
     # The same dictionary gains an observed gene only in a later batch.
     dictionary = pa.array(["b", "a", "unused"])
@@ -164,10 +157,9 @@ def test_arrow_vocabulary_contains_only_observed_values():
         xy = pa.array(np.zeros(len(codes), np.float32))
         batches.append(pa.record_batch([xy, xy, genes], names=["x", "y", "gene"]))
 
-    def scan(columns):
-        return (batch.select(columns) for batch in batches)
-
-    source, names = _arrow_transcripts(scan, "gene", np.float32)
+    source, names = _transcript_source(
+        ds.dataset(pa.Table.from_batches(batches)), "gene", np.float32
+    )
     assert names == ["a", "b"]
     for _ in range(2):
         np.testing.assert_array_equal(

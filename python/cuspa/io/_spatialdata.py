@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ._geoarrow import from_geopandas
-from ._points import _parquet_scan, _partitions, _prefetch_one, _string_gene
+from ._points import _partitions, _string_gene
 
 if TYPE_CHECKING:
     from .._types import Polygons
@@ -93,63 +93,60 @@ def _gene_categories(series):
     return pd.Index(seen) if categorical else pd.Categorical(list(seen)).categories
 
 
-def _arrow_transcripts(scan, gene_column, dtype):
-    import numpy as np
-    import pyarrow as pa
-    import pyarrow.compute as pc
-
-    seen = set()
-    for batch in scan([gene_column]):
-        genes = batch[gene_column]
-        if pa.types.is_dictionary(genes.type):
-            dictionary = genes.dictionary
-            if len(dictionary) <= len(seen) and seen.issuperset(
-                dictionary.to_numpy(zero_copy_only=False)
-            ):
-                continue
-            # A dictionary can include unused entries. Confirm which IDs occur.
-            values = pc.take(dictionary, pc.unique(genes.indices))
-        else:
-            values = pc.unique(genes)
-        seen.update(values.drop_null().to_numpy(zero_copy_only=False))
-    names = sorted(seen)
-    vocabulary = pa.array(names, type=pa.string())
-
-    def batches():
-        for batch in scan(["x", "y", gene_column]):
-            genes = batch[gene_column].dictionary_encode()
-            lookup = pc.index_in(genes.dictionary, value_set=vocabulary)
-            ids = pc.take(lookup, genes.indices)
-            if ids.null_count:
-                ids = pc.fill_null(ids, -1)
-            xy = np.empty((len(batch), 2), dtype=dtype)
-            xy[:, 0], xy[:, 1] = batch["x"], batch["y"]
-            yield xy, ids.to_numpy()
-
-    return lambda: _prefetch_one(batches()), names
-
-
 def _transcript_source(pts, gene_column, dtype):
     import numpy as np
 
     dtype = np.dtype(np.float32 if dtype is None else dtype)
     if callable(getattr(pts, "scanner", None)):
+        import pyarrow as pa
+        import pyarrow.compute as pc
         import pyarrow.dataset as ds
 
-        from ._points import _dataset_batches, _point_columns
+        from ._points import _point_columns, _read_batches
 
         if not _string_gene(pts.schema, gene_column):
             raise ValueError(
                 f"Arrow points must contain string gene column {gene_column!r}"
             )
         source = _point_columns(pts.schema)
-        source[gene_column] = gene_column
+        projection = {
+            "x": ds.field(source["x"]),
+            "y": ds.field(source["y"]),
+            gene_column: ds.field(gene_column),
+        }
+        seen = set()
+        for batch in _read_batches(pts, [gene_column], 1 << 20):
+            genes = batch[gene_column]
+            if pa.types.is_dictionary(genes.type):
+                dictionary = genes.dictionary
+                if len(dictionary) <= len(seen) and seen.issuperset(
+                    dictionary.to_numpy(zero_copy_only=False)
+                ):
+                    continue
+                # A dictionary can include unused entries. Confirm which IDs occur.
+                values = pc.take(dictionary, pc.unique(genes.indices))
+            else:
+                values = pc.unique(genes)
+            seen.update(values.drop_null().to_numpy(zero_copy_only=False))
+        names = sorted(seen)
+        vocabulary = pa.array(names, type=pa.string())
 
-        def scan(columns):
-            projection = {name: ds.field(source[name]) for name in columns}
-            return _dataset_batches(pts, projection, 1 << 20, dictionary=gene_column)
+        def batches():
+            for batch in _read_batches(pts, projection, 1 << 20):
+                genes = batch[gene_column]
+                if not pa.types.is_dictionary(genes.type):
+                    genes = genes.dictionary_encode()
+                lookup = pc.index_in(
+                    genes.dictionary.cast(pa.string()), value_set=vocabulary
+                )
+                ids = pc.take(lookup, genes.indices)
+                if ids.null_count:
+                    ids = pc.fill_null(ids, -1)
+                xy = np.empty((len(batch), 2), dtype=dtype)
+                xy[:, 0], xy[:, 1] = batch["x"], batch["y"]
+                yield xy, ids.to_numpy(zero_copy_only=False)
 
-        return _arrow_transcripts(scan, gene_column, dtype)
+        return batches, names
 
     import pandas as pd
 
@@ -158,12 +155,6 @@ def _transcript_source(pts, gene_column, dtype):
         raise ValueError("points must have 'x' and 'y' columns")
     categories = None
     if gene_column is not None and gene_column in pts.columns:
-        if isinstance(pts.dtypes[gene_column], pd.StringDtype):
-            scan = _parquet_scan(pts, dictionary=gene_column)
-            if scan is not None:
-                return _arrow_transcripts(
-                    lambda cols: scan(cols, 1 << 20), gene_column, dtype
-                )
         categories = _gene_categories(pts[gene_column])
         if gene_column not in columns:
             columns.append(gene_column)

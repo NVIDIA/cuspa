@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -23,106 +23,6 @@ def _string_gene(schema, name):
     if pa.types.is_dictionary(field):
         field = field.value_type
     return pa.types.is_string(field) or pa.types.is_large_string(field)
-
-
-def _parquet_scan(frame, dictionary=None):
-    """Project validated Dask Parquet reads in their original partition order."""
-    expr = getattr(frame, "expr", None)
-    aliases = {}
-    # PointsModel.parse renames the projected x/y columns and assigns the
-    # other columns from the same read. Other transforms use Dask.
-    if type(expr).__module__ == "dask.dataframe.dask_expr._expr":
-        try:
-            from dask.dataframe.dask_expr._expr import Assign, ColumnsSetter, Projection
-        except ImportError:
-            return None
-
-        sources = []
-        while type(expr) is Assign:
-            if len(expr.operands) != 3:
-                return None
-            expr, name, series = expr.operands
-            if (
-                type(series) is not Projection
-                or name in ("x", "y")
-                or series.operands[1] != name
-            ):
-                return None
-            sources.append(series.operands[0])
-        if type(expr) is not ColumnsSetter:
-            return None
-        projection, renamed = expr.operands
-        if type(projection) is not Projection or renamed != ["x", "y"]:
-            return None
-        expr, physical = projection.operands
-        if any(source is not expr for source in sources):
-            return None
-        if not isinstance(physical, list) or len(physical) != len(renamed):
-            return None
-        aliases = dict(zip(renamed, physical, strict=True))
-    parquet = "dask.dataframe.dask_expr.io.parquet"
-    if type(expr).__module__ != parquet or type(expr).__name__ != "ReadParquetFSSpec":
-        return None
-    options = dict(zip(expr._parameters, expr.operands, strict=False))
-    overrides = ("filters", "_partitions", "categories", "index")
-    dtypes = [frame.dtypes.get(k) for k in ("x", "y")]
-    if (
-        options.get("engine") != "pyarrow"
-        or options.get("kwargs") not in ({}, {"dtype_backend": None})
-        or any(k not in options or options[k] is not None for k in overrides)
-        or any(str(t) not in ("float32", "float64") for t in dtypes)
-    ):
-        return None
-    info = getattr(expr, "_dataset_info", None)
-    match info, getattr(expr, "_plan", None):
-        case {"ds": ds, "partition_names": []}, {"parts": [*parts]} if ds is not None:
-            import pyarrow.dataset as arrow
-
-            fmt, fs = ds.format, ds.filesystem
-            if dictionary is not None:
-                fmt = arrow.ParquetFileFormat(
-                    read_options=arrow.ParquetReadOptions(
-                        dictionary_columns=[dictionary]
-                    )
-                )
-            sources, fragments = {}, []
-            # A partition that Dask fills by bytes or across files lists its pieces.
-            for part in (p for q in parts for p in (q if isinstance(q, list) else [q])):
-                match part:
-                    case {"piece": (str() as path, groups, None | [])} if (
-                        len(part) == 1
-                    ):
-                        if groups is not None and not isinstance(groups, list):
-                            return None
-                        # Arrow reads the row groups of a subset in file order,
-                        # each once: Dask reads them as they are listed.
-                        if groups and groups != sorted(set(groups) - {None}):
-                            return None
-                    case _:
-                        return None
-                if path not in sources:
-                    sources[path] = fmt.make_fragment(path, filesystem=fs)
-                    if dictionary and not _string_gene(
-                        sources[path].physical_schema, dictionary
-                    ):
-                        return None
-                fragment = sources[path]
-                fragments.append(
-                    fragment
-                    if groups is None
-                    else fragment.subset(row_group_ids=groups)
-                )
-
-            def scan(columns, rows):
-                if aliases:
-                    columns = {
-                        name: arrow.field(aliases.get(name, name)) for name in columns
-                    }
-                return _scan_fragments(fragments, columns, rows)
-
-            # The read by row group takes the same files, and the read itself.
-            scan.fragments, scan.aliases, scan.expr = fragments, aliases, expr
-            return scan if fragments else None
 
 
 def _point_columns(schema):
@@ -145,124 +45,12 @@ def _read_batches(source, columns, rows, **options):
     )
 
 
-def _scan_fragments(fragments, columns, rows, *, dataset=None, dictionary=None):
-    from itertools import batched, groupby
-
-    import pyarrow as pa
-    import pyarrow.dataset as ds
-
-    # Keep Arrow's compressed prefetch bounded even on a single large Parquet file.
-    def pieces():
-        for fragment in fragments:
-            schema = dataset.schema if dataset is not None else fragment.physical_schema
-            row_groups = fragment.row_groups
-            if row_groups is None:
-                yield schema, fragment
-                continue
-            if (
-                dictionary is not None
-                and fragment.filesystem is not None
-                and fragment.format.equals(dataset.format)
-                and schema.equals(fragment.physical_schema)
-            ):
-                fmt, name = dictionary
-                fragment = fmt.make_fragment(
-                    fragment.path,
-                    fragment.filesystem,
-                    fragment.partition_expression,
-                    [r.id for r in row_groups],
-                )
-                field = schema.field(name)
-                schema = schema.set(
-                    schema.get_field_index(name),
-                    field.with_type(pa.dictionary(pa.int32(), field.type)),
-                )
-            if len(row_groups) <= 8:
-                yield schema, fragment
-            else:
-                for part in batched(row_groups, 8):
-                    yield schema, fragment.subset(row_group_ids=[r.id for r in part])
-
-    for group in batched(pieces(), 12 if len(columns) == 1 else 3):
-        for (schema, fmt), same_schema in groupby(
-            group, key=lambda p: (p[0], p[1].format)
-        ):
-            files = [f for _, f in same_schema]
-            first = files[0]
-            source = ds.FileSystemDataset(
-                files,
-                schema,
-                fmt,
-                first.filesystem,
-                root_partition=getattr(dataset, "partition_expression", None),
-            )
-            yield from _read_batches(source, columns, rows)
-
-
-def _dataset_batches(dataset, columns, rows, *, dictionary=None):
-    import pyarrow as pa
-    import pyarrow.dataset as ds
-
-    if isinstance(dataset, ds.FileSystemDataset) and isinstance(
-        dataset.format, ds.ParquetFileFormat
-    ):
-        default = ds.ParquetFileFormat()
-        plain = dataset.format.equals(default)
-        if dictionary is not None:
-            try:
-                fragments = dataset.get_fragments()
-            except ValueError:
-                # Arrow applies the original dataset's filter or projection.
-                pass
-            else:
-                encoding = None
-                if plain and dictionary in dataset.schema.names:
-                    field = dataset.schema.field(dictionary)
-                    if pa.types.is_string(field.type) or pa.types.is_large_string(
-                        field.type
-                    ):
-                        fmt = ds.ParquetFileFormat(
-                            read_options=ds.ParquetReadOptions(
-                                dictionary_columns=[dictionary]
-                            )
-                        )
-                        encoding = fmt, dictionary
-                return _scan_fragments(
-                    fragments, columns, rows, dataset=dataset, dictionary=encoding
-                )
-        if plain and "fragment_scan_options" not in getattr(
-            dataset, "_scan_options", {}
-        ):
-            return _read_batches(
-                dataset,
-                columns,
-                rows,
-                fragment_scan_options=ds.ParquetFragmentScanOptions(pre_buffer=False),
-            )
-    return _read_batches(dataset, columns, rows)
-
-
-def _prefetch_one(batches):
-    from concurrent.futures import ThreadPoolExecutor
-    from contextlib import closing
-
-    with closing(batches), ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(next, batches, None)
-        while (batch := future.result()) is not None:
-            future = pool.submit(next, batches, None)
-            yield batch
-
-
 def host_points(points, *, rows, dtype, buffers=None):
     """Yield contiguous XY slices in polygon precision, in source order."""
     if hasattr(points, "get_partition"):
-        scan = _parquet_scan(points)
-        if scan is None:
-            batches = _partitions(points[["x", "y"]])
-        else:
-            batches = scan(["x", "y"], rows)
+        batches = _partitions(points[["x", "y"]])
     elif hasattr(points, "scanner"):
-        batches = _dataset_batches(
+        batches = _read_batches(
             points, list(_point_columns(points.schema).values()), rows
         )
     elif hasattr(points, "to_batches"):
@@ -330,6 +118,203 @@ _STEPS = {
 _MASK_SIZE = 16
 
 
+class _Unsupported(Exception):
+    """Source or expression that cannot be planned by row group."""
+
+
+class _ParquetSource(NamedTuple):
+    """Parquet fragments and coordinate aliases discovered from a Dask frame."""
+
+    fragments: list
+    aliases: dict[str, str]
+    expr: Any
+
+
+def _dask_api():
+    """Return Dask's internal expression modules when available, else None."""
+    try:
+        from dask.dataframe.dask_expr import _accessor, _expr, new_collection
+        from dask.dataframe.dask_expr.io import parquet
+    except ImportError:
+        return None
+    return _expr, _accessor, parquet, new_collection
+
+
+def _ops(node, cls, arity=None):
+    """Return ``node.operands`` when ``type(node) is cls`` and arity matches."""
+    if cls is None or type(node) is not cls:
+        return None
+    ops = getattr(node, "operands", None)
+    if ops is None or (arity is not None and len(ops) != arity):
+        return None
+    return ops
+
+
+def _dask_delayed_value(expr):
+    """Extract a single literal payload from a dask-expr ``_DelayedExpr``, or None."""
+    operands = getattr(expr, "operands", ())
+    if type(expr).__name__ != "_DelayedExpr" or len(operands) != 1:
+        return None
+    graph = getattr(operands[0], "dask", None)
+    if graph is None:
+        return None
+    try:
+        items = list(dict(graph).values())
+    except TypeError:
+        return None
+    return items[0].value if len(items) == 1 and hasattr(items[0], "value") else None
+
+
+def _pandas_uses_numexpr() -> bool:
+    """Return whether pandas evaluates numeric ops through numexpr."""
+    import pandas as pd
+
+    if not pd.get_option("compute.use_numexpr"):
+        return False
+    try:
+        from pandas.core.computation import expressions
+    except ImportError:
+        from importlib.util import find_spec
+
+        return find_spec("numexpr") is not None
+    return bool(getattr(expressions, "USE_NUMEXPR", False))
+
+
+def _string_null_mode(dtype):
+    """Return ``'na'``, ``'nan'``, ``'object'``, or None for a text column dtype."""
+    import pandas as pd
+
+    if dtype == np.dtype("object"):
+        return "object"
+    if isinstance(dtype, pd.StringDtype):
+        if dtype.na_value is pd.NA:
+            return "na"
+        if isinstance(dtype.na_value, float) and np.isnan(dtype.na_value):
+            return "nan"
+    return None
+
+
+def _unwrap_dask_step(points):
+    """Unwrap one outer Filter or x/y Assign step on a Dask frame."""
+    expr = getattr(points, "expr", None)
+    api = _dask_api()
+    if expr is None or api is None:
+        return points, expr, None, {}
+    _expr, _, _, new_collection = api
+    base = getattr(_expr, "Expr", None)
+    if base is None or not isinstance(expr, base):
+        return points, expr, None, {}
+    if (ops := _ops(expr, getattr(_expr, "Filter", None), 2)) is not None:
+        inner, mask, scale = ops[0], ops[1], {}
+    elif (ops := _ops(expr, getattr(_expr, "Assign", None))) is not None and len(
+        ops
+    ) in (3, 5):
+        pairs = dict(zip(ops[1::2], ops[2::2], strict=True))
+        if not pairs.keys() <= {"x", "y"}:
+            return points, expr, None, {}
+        inner, mask, scale = ops[0], None, pairs
+    else:
+        return points, expr, None, {}
+    if not isinstance(inner, base):
+        return points, expr, None, {}
+    return new_collection(inner), inner, mask, scale
+
+
+def _parquet_source(frame, *, dictionary=None) -> _ParquetSource | None:
+    """Discover Parquet fragments and coordinate aliases for a Dask Parquet frame."""
+    expr = getattr(frame, "expr", None)
+    api = _dask_api()
+    if expr is None or api is None:
+        return None
+    _expr, _, parquet, _ = api
+    assign_cls = getattr(_expr, "Assign", None)
+    setter_cls = getattr(_expr, "ColumnsSetter", None)
+    proj_cls = getattr(_expr, "Projection", None)
+    read_cls = getattr(parquet, "ReadParquetFSSpec", None)
+    if None in (assign_cls, setter_cls, proj_cls, read_cls):
+        return None
+
+    aliases = {}
+    # PointsModel.parse renames the projected x/y columns and assigns the
+    # other columns from the same read. Other transforms use Dask.
+    if type(expr) in (assign_cls, setter_cls):
+        sources = []
+        while (ops := _ops(expr, assign_cls, 3)) is not None:
+            expr, name, series = ops
+            sops = _ops(series, proj_cls, 2)
+            if sops is None or name in ("x", "y") or sops[1] != name:
+                return None
+            sources.append(sops[0])
+        sops = _ops(expr, setter_cls, 2)
+        if sops is None or sops[1] != ["x", "y"]:
+            return None
+        pops = _ops(sops[0], proj_cls, 2)
+        if pops is None or any(s is not pops[0] for s in sources):
+            return None
+        expr, physical = pops
+        if not isinstance(physical, list) or len(physical) != 2:
+            return None
+        aliases = dict(zip(("x", "y"), physical, strict=True))
+
+    if type(expr) is not read_cls:
+        return None
+    params = getattr(expr, "_parameters", None)
+    operands = getattr(expr, "operands", None)
+    if not params or operands is None:
+        return None
+    options = dict(zip(params, operands, strict=False))
+    overrides = ("filters", "_partitions", "categories", "index")
+    dtypes = [frame.dtypes.get(k) for k in ("x", "y")]
+    if (
+        options.get("engine") != "pyarrow"
+        or options.get("kwargs") not in ({}, {"dtype_backend": None})
+        or any(k not in options or options[k] is not None for k in overrides)
+        or any(str(t) not in ("float32", "float64") for t in dtypes)
+    ):
+        return None
+    match getattr(expr, "_dataset_info", None), getattr(expr, "_plan", None):
+        case {"ds": ds, "partition_names": []}, {"parts": [*parts]} if ds is not None:
+            import pyarrow.dataset as arrow
+
+            fmt, fs = ds.format, ds.filesystem
+            if dictionary is not None:
+                fmt = arrow.ParquetFileFormat(
+                    read_options=arrow.ParquetReadOptions(
+                        dictionary_columns=[dictionary]
+                    )
+                )
+            sources, fragments = {}, []
+            # A partition that Dask fills by bytes or across files lists its pieces.
+            for part in (p for q in parts for p in (q if isinstance(q, list) else [q])):
+                match part:
+                    case {"piece": (str() as path, groups, None | [])} if (
+                        len(part) == 1
+                    ):
+                        if groups is not None and not isinstance(groups, list):
+                            return None
+                        # Arrow reads the row groups of a subset in file order,
+                        # each once: Dask reads them as they are listed.
+                        if groups and groups != sorted(set(groups) - {None}):
+                            return None
+                    case _:
+                        return None
+                if path not in sources:
+                    sources[path] = fmt.make_fragment(path, filesystem=fs)
+                    if dictionary and not _string_gene(
+                        sources[path].physical_schema, dictionary
+                    ):
+                        return None
+                fragment = sources[path]
+                fragments.append(
+                    fragment
+                    if groups is None
+                    else fragment.subset(row_group_ids=groups)
+                )
+            return _ParquetSource(fragments, aliases, expr) if fragments else None
+        case _:
+            return None
+
+
 class RowGroups(NamedTuple):
     """Row groups of Parquet-backed points that threads decode independently."""
 
@@ -362,29 +347,31 @@ def _arrow(step, frame, known, columns, steps):
 
     Arrow gives what pandas gives for these steps over columns of ``frame``:
     a boolean column; a column of numbers compared with a number its type
-    holds; a float column times a number; a column of Dask's nullable strings
-    under ``isin(names)`` or ``str.startswith(text)``; and tests joined with
-    ``&``, ``|`` and ``~``. ``known`` holds the stored names, the schema of
-    the files and the dtypes of the frame. ``columns`` takes the stored name
-    of each number or boolean column that a step reads: pandas and Arrow
-    answer its test alike only where no value is missing. ``steps`` is an
-    ``itertools.count`` of the steps met. A value that Arrow does not take, or
-    a name that the files hold twice, raises: pandas says what is wrong with it.
+    holds; a float column times a number; a string column under ``isin(names)``,
+    ``==`` / ``!=``, or (for ``StringDtype``) ``str.startswith(text)``; and
+    tests joined with ``&``, ``|`` and ``~``. ``known`` holds the stored names,
+    the schema of the files and the dtypes of the frame. ``columns`` takes the
+    stored name of each number or boolean column that a step reads: pandas and
+    Arrow answer its test alike only where no value is missing. ``steps`` is an
+    ``itertools.count`` of the steps met.
     """
     import operator
-    from importlib.util import find_spec
 
-    import pandas as pd
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.dataset as ds
-    from dask.dataframe.dask_expr import _accessor, _expr
+
+    api = _dask_api()
+    if api is None:
+        return None
+    _expr, _accessor, _, _ = api
 
     name = type(step).__name__
     operands = list(getattr(step, "operands", ()))
     kind = getattr(_accessor if name == "FunctionMap" else _expr, name, None)
     if (
         next(steps) >= _MASK_SIZE
+        or kind is None
         or type(step) is not kind
         or list(getattr(kind, "_parameters", ())) != _STEPS.get(name)
         or len(operands) != len(_STEPS[name])
@@ -401,23 +388,32 @@ def _arrow(step, frame, known, columns, steps):
         operands.reverse()  # The number stands on either side of the column.
     # Every other step is of one column of this very frame: pandas matches
     # the rows of any other frame by their labels.
-    column = step if name == "Projection" else operands[0]
-    if type(column) is not _expr.Projection or column.operands[0] is not frame:
+    col_ops = _ops(step if name == "Projection" else operands[0], _expr.Projection, 2)
+    if col_ops is None or col_ops[0] is not frame:
         return None
     aliases, schema, dtypes = known
-    label = column.operands[1]
+    label = col_ops[1]
     if type(label) is not str or label not in dtypes:
         return None
     stored = aliases.get(label, label)
+    indices = schema.get_all_field_indices(stored)
+    if len(indices) != 1:
+        return None
     dtype = dtypes[label]
-    held = schema.field(stored).type
+    held = schema.field(indices[0]).type
     field = ds.field(stored)
     value = operands[-1]
-    if isinstance(dtype, np.dtype) and dtype == held.to_pandas_dtype():
+
+    if isinstance(dtype, np.dtype) and dtype.kind in "biuf":
+        try:
+            held_dtype = held.to_pandas_dtype()
+        except (NotImplementedError, TypeError):
+            return None
+        if dtype != held_dtype:
+            return None
         columns.append(stored)
         if name == "Projection":
             return field if pa.types.is_boolean(held) else None
-        # A boolean is no number here.
         if type(value) not in (int, float) or dtype.kind not in "iuf":
             return None
         # pandas compares 64-bit integers with a float as floats, which do
@@ -426,41 +422,54 @@ def _arrow(step, frame, known, columns, steps):
             return None
         if name == "Mul":
             # pandas multiplies a float column by a Python number in the dtype
-            # of the column, and so does Arrow by a scalar of its type.
-            # numexpr types the number otherwise.
-            numexpr = pd.get_option("compute.use_numexpr") and find_spec("numexpr")
-            if dtype.kind != "f" or numexpr:
+            # of the column; active numexpr promotes float32 * Python scalar.
+            if dtype.kind != "f" or (dtype == np.float32 and _pandas_uses_numexpr()):
                 return None
-            if abs(value) <= float(np.finfo(dtype).max):
-                return field * pa.scalar(dtype.type(value))
+            if not np.isfinite(value) or abs(value) > float(np.finfo(dtype).max):
+                return None
+            return field * pa.scalar(dtype.type(value))
+        if name not in ("LT", "LE", "GT", "GE", "EQ", "NE"):
+            return None
         # pandas and Arrow promote a column and a number differently. They
         # compare the same two numbers where the column's type holds it.
-        elif (number := pa.scalar(value, held)).as_py() == value:
+        try:
+            number = pa.scalar(value, held)
+        except (OverflowError, pa.ArrowInvalid, pa.ArrowTypeError):
+            return None
+        if number.as_py() == value:
             return getattr(operator, name.lower())(field, number)
-    # A test of a missing name is missing, and the filter drops its row, in
-    # pandas as in Arrow. A missing name is in no list.
-    elif (
-        isinstance(dtype, pd.StringDtype)
-        and dtype.storage == "pyarrow"
-        and dtype.na_value is pd.NA
-        and held in (pa.string(), pa.large_string())
-    ):
+        return None
+
+    # String column: match pandas 2/3 null semantics for StringDtype and object.
+    mode = _string_null_mode(dtype)
+    if mode is not None and held in (pa.string(), pa.large_string()):
         # A gene column is read as a dictionary. The tests are of its names.
         field = field.cast(pa.string())
         if name == "Isin":
-            # Dask keeps a list, tuple, set or array of plain values as one
-            # piece of data. Anything else is left to pandas.
-            (node,) = dict(value.operands[0].dask).values()
-            names = node.value
-            if type(names) in (list, tuple, set, frozenset, np.ndarray) and all(
-                type(entry) in (str, np.str_) for entry in names
+            names = _dask_delayed_value(value)
+            if (
+                type(names) in (list, tuple, set, frozenset, np.ndarray)
+                and not (isinstance(names, np.ndarray) and names.ndim != 1)
+                and all(type(entry) in (str, np.str_) for entry in names)
             ):
                 return field.isin(pa.array(list(names), pa.string()))
-        elif name == "FunctionMap" and operands[1:3] == ["str", "startswith"]:
-            # One text and no option: pandas also takes several, and ``na``.
-            (prefix,) = operands[3]
-            if type(prefix) is str and value == {}:
-                return pc.starts_with(field, prefix)
+        elif (
+            mode != "object"
+            and name == "FunctionMap"
+            and operands[1:3] == ["str", "startswith"]
+        ):
+            args = operands[3]
+            if (
+                isinstance(args, tuple)
+                and len(args) == 1
+                and type(args[0]) is str
+                and value == {}
+            ):
+                expr = pc.starts_with(field, args[0])
+                return expr if mode == "na" else pc.coalesce(expr, False)
+        elif name in ("EQ", "NE") and type(value) is str:
+            expr = field == value if name == "EQ" else field != value
+            return expr if mode == "na" else pc.coalesce(expr, name == "NE")
     return None
 
 
@@ -469,7 +478,8 @@ def _row_masks(plan, keep, tested):
 
     ``tested`` names the columns that the filter of a frame tests as numbers
     or booleans: pandas and Arrow answer alike only where none of their
-    values is missing. One that is, or a filter that is not boolean, raises.
+    values is missing. One that is, or a filter that is not boolean or has no
+    matching Arrow kernel, raises :class:`_Unsupported`.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -479,7 +489,7 @@ def _row_masks(plan, keep, tested):
     base_columns = {"keep": keep}
 
     def _unchecked_tested(i):
-        """Return tested column names whose null-freeness is not proven by statistics."""
+        """Return tested columns whose null-freeness is not proven by statistics."""
         if not tested:
             return ()
         piece = plan.pieces[i]
@@ -503,7 +513,7 @@ def _row_masks(plan, keep, tested):
             chunk = rg.column(idx)
             if chunk.is_stats_set and chunk.statistics.has_null_count:
                 if chunk.statistics.null_count:
-                    raise TypeError("the row filter does not say which rows it keeps")
+                    raise _Unsupported("tested column contains nulls")
             else:
                 need.append(name)
         return need
@@ -511,22 +521,25 @@ def _row_masks(plan, keep, tested):
     def mask(i):
         """The rows that row group ``i`` keeps."""
         unchecked = _unchecked_tested(i)
-        if unchecked:
-            columns = base_columns | {
-                f"tested {name}": ds.field(name) for name in unchecked
-            }
-        else:
-            columns = base_columns
-        keep_col, *rest = plan.read(i, columns).columns
+        columns = (
+            base_columns | {f"tested {name}": ds.field(name) for name in unchecked}
+            if unchecked
+            else base_columns
+        )
+        try:
+            table = plan.read(i, columns)
+        except (pa.ArrowNotImplementedError, pa.ArrowTypeError) as exc:
+            raise _Unsupported("Arrow cannot evaluate the row filter") from exc
+        keep_col, *rest = table.columns
         boolean = pa.types.is_boolean(keep_col.type) and len(keep_col) == plan.rows[i]
         if not boolean or any(column.null_count for column in rest):
-            raise TypeError("the row filter does not say which rows it keeps")
+            raise _Unsupported("the row filter does not say which rows it keeps")
         return keep_col.combine_chunks()
 
     with ThreadPoolExecutor(max(1, pa.cpu_count())) as pool:
         masks = list(pool.map(mask, range(len(plan.rows))))
     # A row group from which no row stays is not read, whatever it holds.
-    kept = [i for i, mask in enumerate(masks) if mask.true_count]
+    kept = [i for i, m in enumerate(masks) if m.true_count]
     pieces = [plan.pieces[i] for i in kept]
     rows = [masks[i].true_count for i in kept]
     # A mask of billions of rows is large: none where every row stays.
@@ -539,12 +552,10 @@ def _row_groups(points, gene_column=None):
 
     A plan is made for a plain Parquet dataset of Arrow, also under
     ``Dataset.filter``, and for a Dask frame that reads Parquet as
-    :func:`_parquet_scan` takes it, also under one row filter or with x and y
-    scaled, as :func:`_arrow` translates them. Any other source, and any of
-    these that :func:`_planned` turns down, whose files do not open or whose
-    filter Arrow does not evaluate, has no plan and is read as before. That is
-    decided here: of the points, only the columns of a row filter are read
-    for it, on threads. Where a thread cannot start, that error is raised.
+    :func:`_parquet_source` takes it, also under one row filter or with x and y
+    scaled, as :func:`_arrow` translates them. Unsupported sources or
+    expressions return ``None`` so the caller falls back to Dask or Arrow
+    batches. I/O, corrupt-file, and thread-creation errors propagate.
     """
     dataset = callable(getattr(points, "scanner", None))
     if not dataset and not hasattr(points, "get_partition"):
@@ -552,14 +563,12 @@ def _row_groups(points, gene_column=None):
         return None
     try:
         return _planned(points, gene_column, dataset=dataset)
-    except Exception as error:
-        if str(error).startswith("can't start new"):
-            raise  # The bounded batches need threads too, and may not answer without.
-        return None  # The scan or pandas says what is wrong.
+    except _Unsupported:
+        return None
 
 
 def _planned(points, gene_column, *, dataset):
-    """Make the plan of :func:`_row_groups`, which answers what is raised here."""
+    """Make the plan of :func:`_row_groups`, raising :class:`_Unsupported`."""
     from itertools import count
 
     import pyarrow as pa
@@ -574,18 +583,32 @@ def _planned(points, gene_column, *, dataset):
         if not isinstance(points, ds.FileSystemDataset) or points.format != plain:
             return None
         schema = points.schema
-        source = _point_columns(schema)
+        try:
+            source = _point_columns(schema)
+        except ValueError:
+            return None
         if gene_column is not None and not _string_gene(schema, gene_column):
             return None
         # Dataset.filter keeps its expression, the only scan option such a dataset
         # carries, and the fragments it applies to out of the public interface.
-        if getattr(points, "_scan_options", None):
-            ((option, keep),) = points._scan_options.items()
-            if option != "filter" or not isinstance(keep, ds.Expression):
+        scan_options = getattr(points, "_scan_options", None)
+        if scan_options:
+            if not isinstance(scan_options, dict) or len(scan_options) != 1:
+                return None
+            ((option, keep),) = scan_options.items()
+            get_fragments = getattr(points, "_get_fragments", None)
+            if (
+                option != "filter"
+                or not isinstance(keep, ds.Expression)
+                or not callable(get_fragments)
+            ):
                 return None
             # As a scan does, leave out the row groups that statistics rule out.
-            held = points._get_fragments(None)
-            fragments = [f.subset(filter=keep, schema=schema) for f in held]
+            held = get_fragments(None)
+            try:
+                fragments = [f.subset(filter=keep, schema=schema) for f in held]
+            except (pa.ArrowNotImplementedError, pa.ArrowTypeError) as exc:
+                raise _Unsupported("Arrow cannot bind dataset filter") from exc
         else:
             fragments = list(points.get_fragments())
         # A row group read alone does not know what a partition guarantees.
@@ -598,6 +621,8 @@ def _planned(points, gene_column, *, dataset):
             fmt = ds.ParquetFileFormat(read_options=options)
             fresh = []
             for fragment in fragments:
+                if fragment.filesystem is None:
+                    return None
                 again = fmt.make_fragment(fragment.path, fragment.filesystem)
                 # A file written again since the dataset read it is left to the
                 # scan of the dataset, which reports it.
@@ -610,35 +635,22 @@ def _planned(points, gene_column, *, dataset):
     else:
         import pandas as pd
 
-        expr = getattr(points, "expr", None)
-        mask = None
-        below = points
-        if type(expr).__module__ == "dask.dataframe.dask_expr._expr":
-            from dask.dataframe.dask_expr import _expr, new_collection
-
-            # One step above the read: a row filter, or x and y assigned.
-            if type(expr) is _expr.Filter and len(expr.operands) == 2:
-                expr, mask = expr.operands
-            elif type(expr) is _expr.Assign and len(expr.operands) in (3, 5):
-                pairs = dict(zip(expr.operands[1::2], expr.operands[2::2], strict=True))
-                if pairs.keys() <= {"x", "y"}:
-                    expr, scale = expr.operands[0], pairs
-            below = new_collection(expr)
+        below, expr, mask, scale = _unwrap_dask_step(points)
         # Only text is read as codes. The frame names any other gene by its categories.
         dtypes = points.dtypes
         gene = dtypes.get(gene_column)
         if gene_column is not None and not isinstance(gene, pd.StringDtype):
             return None
-        scan = _parquet_scan(below, dictionary=gene_column)
-        if scan is None:
+        discovered = _parquet_source(below, dictionary=gene_column)
+        if discovered is None:
             return None
-        fragments = scan.fragments
-        source = {axis: scan.aliases.get(axis, axis) for axis in "xy"}
+        fragments = discovered.fragments
+        source = {axis: discovered.aliases.get(axis, axis) for axis in "xy"}
         schema = fragments[0].metadata.schema.to_arrow_schema()
-        known = scan.aliases, schema, dtypes
+        known = discovered.aliases, schema, dtypes
         if mask is not None:
             # Dask moves no filter into such a read: pandas tests every row.
-            if getattr(type(scan.expr), "_filter_passthrough", 1) is not False:
+            if getattr(type(discovered.expr), "_filter_passthrough", None) is not False:
                 return None
             keep = _arrow(mask, expr, known, tested, count())
             if keep is None:
@@ -666,13 +678,21 @@ def _planned(points, gene_column, *, dataset):
         index = meta.get("index_columns", ())
         levels = meta.get("column_indexes", ())
         for column in meta.get("columns", ()):
-            if column.get("field_name", column["name"]) not in (column["name"], *index):
+            col_name = column.get("name")
+            if column.get("field_name", col_name) not in (col_name, *index):
                 return None
         for key in index:
-            ok = key in stated.names if type(key) is str else key.get("name") is None
+            ok = (
+                key in stated.names
+                if type(key) is str
+                else isinstance(key, dict) and key.get("name") is None
+            )
             if not ok:
                 return None
-        if any(level.get("pandas_type") != "unicode" for level in levels):
+        if any(
+            not isinstance(level, dict) or level.get("pandas_type") != "unicode"
+            for level in levels
+        ):
             return None
         for group in fragment.row_groups:
             if group.num_rows > _GROUP_ROWS:
@@ -692,7 +712,9 @@ def _planned(points, gene_column, *, dataset):
     if small and (dataset or keep is not None or scale):
         return None
     pieces = [fragment.subset(row_group_ids=[i]) for fragment, i in pieces]
-    # x and y are float columns of one type: Arrow raises for a name held twice.
+    # x and y are float columns of one type and uniquely named in the schema.
+    if any(len(schema.get_all_field_indices(source[axis])) != 1 for axis in "xy"):
+        return None
     kind, other = (schema.field(source[axis]).type for axis in "xy")
     if kind != other or kind not in (pa.float32(), pa.float64()):
         return None

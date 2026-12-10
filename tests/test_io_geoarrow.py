@@ -44,64 +44,42 @@ def test_file_dataset_coordinates_preserve_partitions_and_filters(tmp_path, fmt)
         np.testing.assert_array_equal(np.concatenate(got), expected)
 
 
-def test_prefetch_closes_source_after_one_pending_batch():
-    from threading import Event
-
-    from cuspa.io._points import _prefetch_one
-
-    pending, closed = Event(), Event()
-    seen = []
-
-    def batches():
-        try:
-            for i in range(4):
-                seen.append(i)
-                if i == 1:
-                    pending.set()
-                yield i
-        finally:
-            closed.set()
-
-    reader = _prefetch_one(batches())
-    assert next(reader) == 0 and pending.wait(5)
-    reader.close()
-    assert closed.is_set() and seen == [0, 1]
-
-
-def test_dictionary_scan_bounds_row_groups_and_preserves_arrow_projection(
-    tmp_path, monkeypatch
+def test_arrow_dataset_fallback_transcript_source_handles_filters_schemas_and_memory(
+    tmp_path,
 ):
     import pyarrow.dataset as ds
     import pyarrow.parquet as pq
 
-    from cuspa.io import _points
+    from cuspa.io._points import _row_groups
+    from cuspa.io._spatialdata import _transcript_source
 
     genes = pa.array((["B", None, "A"] * 10), pa.large_string())
-    pq.write_table(
-        pa.table({"raw_gene": genes}), tmp_path / "data.parquet", row_group_size=1
-    )
+    x = pa.array(np.arange(len(genes), dtype=np.float32))
+    y = pa.array(np.arange(len(genes), dtype=np.float32) * 2)
+    table = pa.table({"x_location": x, "y_location": y, "raw_gene": genes})
+    pq.write_table(table, tmp_path / "data.parquet", row_group_size=1)
     src = ds.dataset(tmp_path, format="parquet")
-    projection = {"g": ds.field("raw_gene")}
-    read = _points._read_batches
-    groups = []
 
-    def recorded(group, cols, rows):
-        groups.append([len(f.row_groups) for f in group.get_fragments()])
-        return read(group, cols, rows)
+    def decode(dataset):
+        batches, names = _transcript_source(dataset, "raw_gene", np.float32)
+        xy, ids = zip(*batches(), strict=True)
+        return (
+            np.concatenate(xy, axis=0),
+            names,
+            [None if i < 0 else names[i] for i in np.concatenate(ids)],
+        )
 
-    monkeypatch.setattr(_points, "_read_batches", recorded)
-    actual = list(_points._dataset_batches(src, projection, 4, dictionary="raw_gene"))
-    assert groups == [[8, 8, 8, 6]]
-    assert all(
-        b["g"].type == pa.dictionary(pa.int32(), pa.large_string()) for b in actual
-    )
-    assert pa.Table.from_batches(actual)["g"].to_pylist() == genes.to_pylist()
-    monkeypatch.setattr(_points, "_read_batches", read)
+    xy_all, names_all, decoded_all = decode(src)
+    assert names_all == ["A", "B"]
+    assert decoded_all == genes.to_pylist()
+    np.testing.assert_array_equal(xy_all[:, 0], x.to_numpy())
+
     filtered = src.filter(ds.field("raw_gene") == "B")
-    matches = _points._dataset_batches(filtered, projection, 4, dictionary="raw_gene")
-    assert pa.Table.from_batches(matches)["g"].to_pylist() == ["B"] * 10
+    _, names_b, decoded_b = decode(filtered)
+    assert names_b == ["B"]
+    assert decoded_b == ["B"] * 10
 
-    # A changed logical schema and a custom format retain their declared reader.
+    # A changed logical schema and a custom format fall back cleanly.
     custom = ds.ParquetFileFormat(
         default_fragment_scan_options=ds.ParquetFragmentScanOptions(pre_buffer=False)
     )
@@ -109,20 +87,20 @@ def test_dictionary_scan_bounds_row_groups_and_preserves_arrow_projection(
         src.replace_schema(src.schema.append(pa.field("missing", pa.int8()))),
         ds.dataset(tmp_path, format=custom),
     ):
-        assert all(
-            b["g"].type == pa.large_string()
-            for b in _points._dataset_batches(
-                other, projection, 4, dictionary="raw_gene"
-            )
-        )
+        assert _row_groups(other, "raw_gene") is None
+        _, names_o, decoded_o = decode(other)
+        assert names_o == ["A", "B"]
+        assert decoded_o == genes.to_pylist()
 
     buf = pa.BufferOutputStream()
-    pq.write_table(pa.table({"raw_gene": genes}), buf)
+    pq.write_table(table, buf)
     fmt = ds.ParquetFileFormat()
     frag = fmt.make_fragment(pa.BufferReader(buf.getvalue()))
     memory = ds.FileSystemDataset([frag], frag.physical_schema, fmt)
-    batches = _points._dataset_batches(memory, projection, 4, dictionary="raw_gene")
-    assert pa.Table.from_batches(batches)["g"].to_pylist() == genes.to_pylist()
+    assert _row_groups(memory, "raw_gene") is None
+    _, names_m, decoded_m = decode(memory)
+    assert names_m == ["A", "B"]
+    assert decoded_m == genes.to_pylist()
 
 
 def test_from_geopandas_polygon_with_hole():
