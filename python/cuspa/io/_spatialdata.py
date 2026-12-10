@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ._geoarrow import from_geopandas
+from ._points import _partitions, _string_gene
 
 if TYPE_CHECKING:
     from .._types import Polygons
@@ -75,6 +76,144 @@ def from_spatialdata(sdata: Any, shape_key: str, *, dtype: Any = None) -> Polygo
     return from_geopandas(gdf, dtype=dtype)
 
 
+def _gene_categories(series):
+    import pandas as pd
+
+    categorical = isinstance(series.dtype, pd.CategoricalDtype)
+    # Dask lists no category of an Arrow dictionary that lacks pandas metadata.
+    listed = categorical and len(series.dtype.categories)
+    if listed and getattr(series.cat, "known", True):
+        return series.dtype.categories
+    seen = {}
+    for part in _partitions(series):
+        values = part.cat.categories if categorical else part.dropna().unique()
+        seen.update(dict.fromkeys(values))
+        del part
+    # Categorical partitions retain declared order, including unused categories.
+    return pd.Index(seen) if categorical else pd.Categorical(list(seen)).categories
+
+
+def _transcript_source(pts, gene_column, dtype):
+    import numpy as np
+
+    dtype = np.dtype(np.float32 if dtype is None else dtype)
+    if callable(getattr(pts, "scanner", None)):
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        import pyarrow.dataset as ds
+
+        from ._points import _point_columns, _read_batches
+
+        if not _string_gene(pts.schema, gene_column):
+            raise ValueError(
+                f"Arrow points must contain string gene column {gene_column!r}"
+            )
+        source = _point_columns(pts.schema)
+        projection = {
+            "x": ds.field(source["x"]),
+            "y": ds.field(source["y"]),
+            gene_column: ds.field(gene_column),
+        }
+        seen = set()
+        for batch in _read_batches(pts, [gene_column], 1 << 20):
+            genes = batch[gene_column]
+            if pa.types.is_dictionary(genes.type):
+                dictionary = genes.dictionary
+                if len(dictionary) <= len(seen) and seen.issuperset(
+                    dictionary.to_numpy(zero_copy_only=False)
+                ):
+                    continue
+                # A dictionary can include unused entries. Confirm which IDs occur.
+                values = pc.take(dictionary, pc.unique(genes.indices))
+            else:
+                values = pc.unique(genes)
+            seen.update(values.drop_null().to_numpy(zero_copy_only=False))
+        names = sorted(seen)
+        vocabulary = pa.array(names, type=pa.string())
+
+        def batches():
+            for batch in _read_batches(pts, projection, 1 << 20):
+                genes = batch[gene_column]
+                if not pa.types.is_dictionary(genes.type):
+                    genes = genes.dictionary_encode()
+                lookup = pc.index_in(
+                    genes.dictionary.cast(pa.string()), value_set=vocabulary
+                )
+                ids = pc.take(lookup, genes.indices)
+                if ids.null_count:
+                    ids = pc.fill_null(ids, -1)
+                xy = np.empty((len(batch), 2), dtype=dtype)
+                xy[:, 0], xy[:, 1] = batch["x"], batch["y"]
+                yield xy, ids.to_numpy(zero_copy_only=False)
+
+        return batches, names
+
+    import pandas as pd
+
+    columns = ["x", "y"]
+    if "x" not in pts.columns or "y" not in pts.columns:
+        raise ValueError("points must have 'x' and 'y' columns")
+    categories = None
+    if gene_column is not None and gene_column in pts.columns:
+        categories = _gene_categories(pts[gene_column])
+        if gene_column not in columns:
+            columns.append(gene_column)
+
+    def batches():
+        for frame in _partitions(pts[columns]):
+            for start in range(0, max(1, len(frame)), 1 << 20):
+                part = frame.iloc[start : start + (1 << 20)]
+                xy = np.empty((len(part), 2), dtype=dtype)
+                xy[:, 0], xy[:, 1] = part["x"], part["y"]
+                ids = None
+                if categories is not None:
+                    gene = pd.Categorical(part[gene_column]).set_categories(categories)
+                    ids = gene.codes.astype(np.int32, copy=False)
+                yield xy, ids
+
+    return batches, None if categories is None else [str(x) for x in categories]
+
+
+def _staged_transcripts(points, gene_column, cp, dtype):
+    """Load Parquet-backed points by row group into device arrays of their size.
+
+    Returns None where no plan says how, a batch finds no room on the device or
+    a row group does not decode: the frame is then read as before.
+    """
+    import numpy as np
+
+    from .. import _core
+    from ._points import _row_groups
+    from ._staging import Stage, Unreadable
+
+    floats = np.dtype(dtype) in (np.float32, np.float64)
+    plan = _row_groups(points, gene_column) if floats else None
+    if plan is None:
+        return None
+    start = 0
+    names = None
+    # Every read needs these arrays: a device without room for them says so here.
+    xy = cp.empty((sum(plan.rows), 2), dtype)
+    ids = cp.empty(len(xy), cp.int32) if plan.gene else None
+    try:
+        with Stage(plan, cp, names=_core.NameTable() if plan.gene else None) as stage:
+            for (x, y, *codes), parts in stage.columns():
+                stop = start + len(x)
+                # The device writes every row into its place in the result.
+                _core.pack_xy(x, y, xy[start:stop], stage.stream.ptr)
+                if codes:
+                    stage.gene_ids(codes[0], parts, ids[start:stop])
+                start = stop
+            if ids is not None:
+                names, rank = stage.genes()
+                # In place: a second array of the ids may not fit the device.
+                # A missing gene, -1, takes the entry appended for it.
+                cp.take(cp.asarray(np.append(rank, np.int32(-1))), ids, out=ids)
+    except (MemoryError, Unreadable):
+        return None
+    return Transcripts(xy, ids, names)
+
+
 def transcripts_from_spatialdata(
     sdata: Any,
     points_key: str,
@@ -101,13 +240,45 @@ def transcripts_from_spatialdata(
     Returns
     -------
     :class:`Transcripts`
+
+    Notes
+    -----
+    Where the files allow, points read from Parquet into ``float32`` or
+    ``float64`` are decoded by row group on worker threads, also under one row
+    filter or with scaled coordinates, where a gene column that is read is text.
     """
     cp = _require_cupy()
     if dtype is None:
         dtype = cp.float32
 
     pts = sdata[points_key]
-    # Dask dataframe → pandas (single materialization).
+    if hasattr(pts, "get_partition"):
+        # Parquet-backed points are read by row group where a plan says how:
+        # before Dask counts the rows, for which it computes a filtered frame once.
+        gene = (
+            gene_column
+            if gene_column is not None and gene_column in pts.columns
+            else None
+        )
+        staged = _staged_transcripts(pts, gene, cp, dtype)
+        if staged is not None:
+            return staged
+        batches, names = _transcript_source(pts, gene_column, dtype)
+        xy = cp.empty((len(pts["x"]), 2), dtype=dtype)
+        ids = None if names is None else cp.empty(len(xy), dtype=cp.int32)
+        stop = 0
+        for coords, codes in batches():
+            start, stop = stop, stop + len(coords)
+            if stop > len(xy):
+                raise ValueError(
+                    "number of points changed while reading the points frame"
+                )
+            xy[start:stop].set(coords)
+            if ids is not None:
+                ids[start:stop].set(codes)
+        if stop != len(xy):
+            raise ValueError("number of points changed while reading the points frame")
+        return Transcripts(xy, ids, names)
     if hasattr(pts, "compute"):
         pts = pts.compute()
 

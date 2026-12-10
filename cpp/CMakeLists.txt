@@ -21,10 +21,17 @@ nanobind_add_module(
   LTO
   NB_STATIC
   src/aggregate/aggregate.cu
+  src/aggregate/host_plan.cpp
   src/index/index.cu
   src/module.cpp
   src/query/query.cu
+  src/stage/names.cpp
+  src/stage/stage.cu
 )
+
+# nanobind defaults to -Os. Optimize the per-transcript and per-name host loops for throughput.
+set_source_files_properties(src/aggregate/host_plan.cpp src/stage/names.cpp
+                            PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-O3>")
 
 target_link_libraries(_core PRIVATE CUDA::cudart)
 

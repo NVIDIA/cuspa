@@ -21,7 +21,8 @@ std::int64_t aggregate_to_cells_entry(DeviceArray<Device> cell_ids,
                                       DeviceArray<Device> out_indptr,
                                       DeviceArray<Device> out_indices_scratch,
                                       DeviceArray<Device> out_data_scratch,
-                                      std::uintptr_t stream_handle) {
+                                      std::uintptr_t stream_handle,
+                                      std::int32_t num_genes) {
   _require_1d(cell_ids, "cell_ids");
   _require_1d(gene_ids, "gene_ids");
   _require_1d(out_indptr, "out_indptr");
@@ -40,10 +41,10 @@ std::int64_t aggregate_to_cells_entry(DeviceArray<Device> cell_ids,
   if (static_cast<std::int64_t>(gene_ids.shape(0)) != N) {
     throw std::invalid_argument("cell_ids and gene_ids must have the same length");
   }
-  if (num_cells < 0) {
-    throw std::invalid_argument("num_cells must be non-negative");
+  if (num_cells < 0 || num_genes < 0) {
+    throw std::invalid_argument("num_cells and num_genes must be non-negative");
   }
-  if (static_cast<std::int64_t>(out_indptr.shape(0)) != num_cells + 1) {
+  if (static_cast<std::int64_t>(out_indptr.shape(0)) != static_cast<std::int64_t>(num_cells) + 1) {
     throw std::invalid_argument("out_indptr must have length num_cells + 1");
   }
   if (static_cast<std::int64_t>(out_indices_scratch.shape(0)) < N ||
@@ -57,6 +58,7 @@ std::int64_t aggregate_to_cells_entry(DeviceArray<Device> cell_ids,
                                 static_cast<std::int32_t const*>(gene_ids.data()),
                                 N,
                                 num_cells,
+                                num_genes,
                                 static_cast<std::int32_t*>(out_indptr.data()),
                                 static_cast<std::int32_t*>(out_indices_scratch.data()),
                                 static_cast<std::int32_t*>(out_data_scratch.data()),
@@ -217,18 +219,22 @@ template <typename Device>
 void bind_aggregate_device(nb::module_& m) {
   m.def("aggregate_to_cells",
         &cuspa::aggregate_to_cells_entry<Device>,
+        nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("cell_ids"),
         nb::arg("gene_ids"),
         nb::arg("num_cells"),
         nb::arg("out_indptr"),
         nb::arg("out_indices_scratch"),
         nb::arg("out_data_scratch"),
-        nb::arg("stream") = std::uintptr_t{0},
+        nb::arg("stream")    = std::uintptr_t{0},
+        nb::arg("num_genes") = std::int32_t{0},
         "Build a CSR count matrix over (cell_id, gene_id) pairs. Returns K, "
         "the number of unique (cell, gene) pairs — caller slices the scratch "
-        "buffers to [:K] to get the CSR indices/data arrays.");
+        "buffers to [:K] to get the CSR indices/data arrays. A positive "
+        "num_genes bounds the gene ids and shortens the sort.");
   m.def("merge_csr_count",
         &cuspa::merge_csr_count_entry<Device>,
+        nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("a_indptr"),
         nb::arg("a_indices"),
         nb::arg("b_indptr"),
@@ -241,6 +247,7 @@ void bind_aggregate_device(nb::module_& m) {
         "of non-zeros.");
   m.def("merge_csr_fill",
         &cuspa::merge_csr_fill_entry<Device>,
+        nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("a_indptr"),
         nb::arg("a_indices"),
         nb::arg("a_data"),
