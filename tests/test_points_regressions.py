@@ -59,6 +59,10 @@ def _labels(frame):
     return np.where(low, 0, np.where(high, 1, -1))
 
 
+def _full(*args, **kwargs):
+    raise MemoryError("no room on the device")
+
+
 def _write(directory, table, files=6, **options):
     step = -(-len(table) // files)
     for i in range(files):
@@ -216,6 +220,15 @@ def test_genes_that_change_between_the_reads_are_reported(
         points = points.map_partitions(
             lambda part: part.sample(frac=0.2), meta=points._meta
         )
+        # Computed once, such a frame counts as it is.
+        inside = table.assign(x=5, y=5)
+        inside = dd.from_pandas(inside, npartitions=4)
+        inside = inside.map_partitions(
+            lambda part: part.sample(frac=0.2), meta=inside._meta
+        )
+        assert cs.tl.aggregate_to_cells(inside, _polygons()).data.sum() == 200
+        # A device without room for the counts leaves them to two reads.
+        monkeypatch.setattr(_aggregate, "_aggregate_partitions", _full)
     else:
         # Row groups this small are read in one scan of the dataset.
         monkeypatch.setattr(cs.io._points, "_MANY_GROUPS", 1)
@@ -543,8 +556,22 @@ def test_the_loader_reads_categorical_files_once(tmp_path, monkeypatch, genes):
     # Declared names stay in their order; next to text only those that occur count.
     order = {"different": [*lists[0], "Y"], "mixed": ["a", "b", "c", "d"]}
     assert tx.gene_names == order.get(genes, lists[0])
-    csr = cs.tl.aggregate_to_cells(points, _polygons())
-    assert csr.gene_names == tx.gene_names
+    inside = expected[(_labels(expected) >= 0) & expected["feature_name"].notna()]
+    counts = inside["feature_name"].astype(object).value_counts()
+    for room in (True, False):
+        reads.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(_aggregate, "_PARTITION_ROWS", 500)
+            if not room:
+                patch.setattr(_aggregate, "_aggregate_partitions", _full)
+            csr = cs.tl.aggregate_to_cells(points, _polygons())
+        assert len(reads) == 2 - room
+        assert csr.gene_names == tx.gene_names
+        found = np.bincount(csr.indices, csr.data, minlength=len(csr.gene_names))
+        named = dict(zip(csr.gene_names, found.astype(int), strict=True))
+        assert {k: v for k, v in named.items() if v} == counts.to_dict()
+        for start, stop in zip(csr.indptr[:-1], csr.indptr[1:], strict=True):
+            assert (np.diff(csr.indices[start:stop]) > 0).all()
 
 
 def test_partitions_of_files_are_computed_side_by_side(tmp_path, monkeypatch):

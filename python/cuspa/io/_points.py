@@ -96,11 +96,12 @@ def _delayed(frame, columns):
     return [select(part, columns) for part in frame.to_delayed()]
 
 
-def _partitions(frame, columns, convert=None):
+def _partitions(frame, columns, convert=None, *, together=False):
     """Yield ``columns`` of a frame as pandas, partition by partition.
 
     ``convert`` is called on each, for files on the threads that read them, and on
-    a million rows at a time of a frame that is in memory as a whole.
+    a million rows at a time of a frame that is in memory as a whole. With
+    ``together``, Dask computes all partitions in one call.
     """
     steps = _steps(frame) if _is_dask(frame) else None
     if steps in (None, "whole"):
@@ -117,6 +118,7 @@ def _partitions(frame, columns, convert=None):
     # Of a step of the caller, Dask computes one partition at a time: it may need
     # much memory. A read of a few columns of files does not.
     count = _PARTITIONS_AT_ONCE if steps == "rows" else 1
+    count = max(1, len(parts)) if together else count
     task = dask.delayed(_converted, pure=False)
     for start in range(0, len(parts), count):
         tasks = [task(convert, part) for part in parts[start : start + count]]

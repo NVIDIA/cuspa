@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 _INT32_MAX = 2**31 - 1
 # Batches of row groups that one reduction counts on the device.
 _STAGED_BATCHES = 4
+# Rows of partitions that one reduction counts on the device.
+_PARTITION_ROWS = 1 << 23
 # Device points of a batch however little memory is free: a pool may hold more than
 # it says, and a batch that finds no room is halved.
 _DEVICE_ROWS = 1 << 20
@@ -528,6 +530,71 @@ def _aggregate_staged(plan, polygons, num_genes, num_cells, stream):
         raise MemoryError("insufficient memory for the count matrix of staged batches")
 
 
+def _aggregate_partitions(
+    frame, gene_column, polygons, num_genes, *, num_cells, stream
+):
+    """Aggregate a Dask frame by partition, computing each once.
+
+    The genes are numbered as the partitions name them, and the columns are put in
+    order at the end, as in :func:`_aggregate_staged`.
+    """
+    import cupy as cp
+
+    from ..io._spatialdata import _encoded, _Names, _renumbered
+
+    coords = polygons.points_xy
+    queue = cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null
+    found, runs, held = _Names(), [], []
+
+    def count():
+        """Count the partitions held on the device, and merge the counts."""
+        rows = sum(len(ids) for _, ids in held)
+        xy, ids = cp.empty((rows, 2), coords.dtype), cp.empty(rows, cp.int32)
+        stop = 0
+        for part, codes in held:
+            start, stop = stop, stop + len(codes)
+            xy[start:stop].set(part)
+            ids[start:stop].set(codes)
+        held.clear()
+        runs.append(
+            _aggregate_one_batch(
+                xy,
+                ids,
+                polygons,
+                _INT32_MAX,
+                num_cells=num_cells,
+                stream=stream,
+                key_num_genes=max(1, len(found)),
+                check_genes=False,
+            )
+        )
+        _fold(runs, stream)
+
+    encode = partial(_encoded, gene_column=gene_column, dtype=np.dtype(coords.dtype))
+    with coords.device, queue:
+        for xy, codes, genes in _points._partitions(
+            frame, ("x", "y", gene_column), encode
+        ):
+            codes = _renumbered(codes, found.add(*genes))
+            for start in range(0, len(xy), _PARTITION_ROWS):
+                rows = slice(start, start + _PARTITION_ROWS)
+                held.append((xy[rows], codes[rows]))
+                if sum(len(ids) for _, ids in held) >= _PARTITION_ROWS:
+                    count()
+        if held or not runs:
+            count()
+        _fold(runs, stream, every=True)
+        names, places = found.finish()
+        if num_genes is not None and num_genes != len(names):
+            raise ValueError("num_genes differs from the table's gene vocabulary")
+        arrays = runs[0].indptr, runs[0].indices, runs[0].data
+        if runs[0].nnz:
+            _core.sort_csr_rows(*arrays, cp.asarray(places), len(names), stream)
+        arrays = [array.get() for array in arrays]
+    names = [str(name) for name in names]
+    return CSRMatrix(*arrays, (num_cells, len(names)), names)
+
+
 def _count_records(csr):
     """Download bounded, already coalesced (cell, gene, count) triples."""
     ptr = csr.indptr.get()
@@ -646,6 +713,21 @@ def aggregate_to_cells(
                 raise MemoryError(str(error)) from error
             except (MemoryError, _staging.Unreadable):
                 pass  # The bounded batches below take little memory and any file.
+        # A read by row group that gave up leaves little hope for another on the device.
+        elif _points._is_dask(batches) and {"x", "y"} <= set(batches.columns):
+            try:
+                return _aggregate_partitions(
+                    batches,
+                    gene_column,
+                    polygons,
+                    num_genes,
+                    num_cells=num_cells,
+                    stream=stream,
+                )
+            except (MemoryError, RuntimeError) as error:
+                if not _oom(error):
+                    raise
+                error.__traceback__ = None  # Its frames hold the memory of the step.
         replay, names = _transcript_source(batches, gene_column, coords.dtype)
         if num_genes is not None and num_genes != len(names):
             raise ValueError("num_genes differs from the table's gene vocabulary")

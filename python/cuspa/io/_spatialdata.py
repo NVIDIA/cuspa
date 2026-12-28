@@ -15,6 +15,7 @@ from ._points import (
     _parquet_source,
     _partitions,
     _settled,
+    _steps,
     _string_gene,
 )
 
@@ -136,6 +137,9 @@ class _Names:
         self._text = False
         self._last = None
 
+    def __len__(self):
+        return len(self._ids)
+
     def add(self, names, used, categorical):
         """Take the genes of a partition; return the id of each of its names."""
         import numpy as np
@@ -253,9 +257,8 @@ def _transcript_source(pts, gene_column, dtype):
         for xy, codes, genes in _partitions(pts, columns, encode):
             ids = None
             if categories is not None:
-                # A missing gene, -1, takes the entry appended for it.
-                table = np.append(categories.get_indexer(genes[0]), -1).astype(np.int32)
-                ids = table[codes]
+                table = categories.get_indexer(genes[0]).astype(np.int32)
+                ids = _renumbered(codes, table)
                 if ((ids < 0) & (codes >= 0)).any():
                     raise ValueError(
                         "genes changed between two reads of the points frame, "
@@ -266,39 +269,6 @@ def _transcript_source(pts, gene_column, dtype):
                 yield xy[rows], None if ids is None else ids[rows]
 
     return batches, None if categories is None else [str(x) for x in categories]
-
-
-def _file_transcripts(points, gene_column, cp, dtype):
-    """Load points of Parquet files by partition, reading each once."""
-    import numpy as np
-
-    columns = tuple(dict.fromkeys(("x", "y", gene_column or "x")))
-    # Files state their length.
-    xy = cp.empty((len(points["x"]), 2), dtype=dtype)
-    ids = None if gene_column is None else cp.empty(len(xy), dtype=cp.int32)
-    found = _Names()
-    stop = 0
-    encode = partial(_encoded, gene_column=gene_column, dtype=np.dtype(dtype))
-    for coords, codes, genes in _partitions(points, columns, encode):
-        start, stop = stop, stop + len(coords)
-        if stop > len(xy):
-            break
-        xy[start:stop].set(coords)
-        if ids is not None:
-            table = found.add(*genes)
-            if (table != np.arange(len(table))).any():
-                # A missing gene, -1, takes the entry appended for it.
-                codes = np.append(table, np.int32(-1))[codes]
-            ids[start:stop].set(codes)
-    if stop != len(xy):
-        raise ValueError("number of points changed while reading the points frame")
-    if ids is None:
-        return Transcripts(xy, None, None)
-    names, places = found.finish()
-    if (places != np.arange(len(places))).any():
-        # In place: a second array of the ids may not fit the device.
-        cp.take(cp.asarray(np.append(places, np.int32(-1))), ids, out=ids)
-    return Transcripts(xy, ids, [str(name) for name in names])
 
 
 def _staged_transcripts(points, gene_column, cp, dtype):
@@ -339,6 +309,52 @@ def _staged_transcripts(points, gene_column, cp, dtype):
     except (MemoryError, Unreadable):
         return None
     return Transcripts(xy, ids, names)
+
+
+def _partition_transcripts(points, gene_column, cp, dtype):
+    """Load points by partition, computing each once."""
+    import numpy as np
+
+    columns = tuple(dict.fromkeys(("x", "y", gene_column or "x")))
+    encode = partial(_encoded, gene_column=gene_column, dtype=np.dtype(dtype))
+    if _parquet_source(points) is not None:
+        rows = len(points["x"])  # Files state their length.
+        parts = _partitions(points, columns, encode)
+    else:
+        # Dask counts the rows of any other frame by computing it, and fails to
+        # under some filters.
+        parts = list(_partitions(points, columns, encode, together=True))
+        rows = sum(len(part[0]) for part in parts)
+    xy = cp.empty((rows, 2), dtype=dtype)
+    ids = None if gene_column is None else cp.empty(rows, dtype=cp.int32)
+    found = _Names()
+    stop = 0
+    for coords, codes, genes in parts:
+        start, stop = stop, stop + len(coords)
+        if stop > rows:
+            break
+        xy[start:stop].set(coords)
+        if ids is not None:
+            ids[start:stop].set(_renumbered(codes, found.add(*genes)))
+    if stop != rows:
+        raise ValueError("number of points changed while reading the points frame")
+    if ids is None:
+        return Transcripts(xy, None, None)
+    names, places = found.finish()
+    if (places != np.arange(len(places))).any():
+        # In place: a second array of the ids may not fit the device.
+        cp.take(cp.asarray(np.append(places, np.int32(-1))), ids, out=ids)
+    return Transcripts(xy, ids, [str(name) for name in names])
+
+
+def _renumbered(codes, table):
+    """Return the entry of ``table`` for each code, and -1 for a missing gene."""
+    import numpy as np
+
+    if (table == np.arange(len(table))).all():
+        return codes
+    # The code -1 takes the entry appended for it.
+    return np.append(table, np.int32(-1))[codes]
 
 
 def transcripts_from_spatialdata(
@@ -395,12 +411,9 @@ def transcripts_from_spatialdata(
         staged = _staged_transcripts(pts, gene, cp, dtype)
         if staged is not None:
             return staged
-        # Files state their length, and are read once, a few partitions at a time.
-        # Any other frame is computed once as a whole: Dask fails to count the
-        # rows under some filters.
         if {"x", "y"} <= set(pts.columns):
-            if _parquet_source(pts) is not None:
-                return _file_transcripts(pts, gene, cp, dtype)
+            if _steps(pts) != "whole":
+                return _partition_transcripts(pts, gene, cp, dtype)
             columns = dict.fromkeys(("x", "y") if gene is None else ("x", "y", gene))
             pts = _computed(pts, tuple(columns))
         batches, names = _transcript_source(pts, gene_column, dtype)

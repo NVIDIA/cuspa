@@ -35,7 +35,8 @@ STARTS = (
     (_assign, "_assignment_batches", AS_BEFORE),
     (_assign, "_overlap_batches", AS_BEFORE),
     (_spatialdata, "_transcript_source", AS_BEFORE),
-    (_spatialdata, "_file_transcripts", AS_BEFORE),
+    (_spatialdata, "_partition_transcripts", AS_BEFORE),
+    (_aggregate, "_aggregate_partitions", AS_BEFORE),
     (_aggregate, "_staged_host", HOST),
 )
 

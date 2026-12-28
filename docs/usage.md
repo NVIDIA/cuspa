@@ -144,10 +144,10 @@ cuSpa reads any other source in bounded batches, or by partition, which is slowe
 eight partitions at a time for Parquet files under steps on single rows, such as
 filters, and one at a time for other frames. It computes a frame that is sorted,
 shuffled or merged (`sort_values`, `set_index`, `merge`) once, as a whole, in host
-memory: store the result as Parquet first if it does not fit. A step that gives
-other rows each time, such as `map_partitions` with a random function, needs
-`points.persist()` before `aggregate_to_cells`, which otherwise raises an error
-where the genes differ.
+memory: store the result as Parquet first if it does not fit. Where the
+counts of a frame do not fit the device, `aggregate_to_cells` reads it twice, and
+raises an error if a step gives other genes the second time, such as
+`map_partitions` with a random function: call `points.persist()` first.
 
 The common cases, and what to write instead:
 
