@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
 Predicate = Literal["contains", "intersects"]
 _ASSIGN_WORK_BYTES = 32 << 20
+# Pieces of points that fit the device before larger ones are tried again.
+_GROW_AFTER = 4
 
 
 def _predicate_flag(predicate: Predicate) -> int:
@@ -100,6 +102,11 @@ def _staged_plan(points, polygons):
     return plan if plan is not None and plan.rows else None
 
 
+def _caller_work(cp):
+    """Record the work of the caller's current stream, which computes its arrays."""
+    return cp.cuda.get_current_stream().record()
+
+
 def _oom(error):
     # CuPy without a memory pool reports a full device in a CUDARuntimeError.
     return (
@@ -129,6 +136,8 @@ def _assignment_batches(
     device = coords.device
     with device:
         queue = cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null
+        if isinstance(points, cp.ndarray):
+            queue.wait_event(_caller_work(cp))
         with queue:
             polygons.ensure_index(stream=stream)
         row_bytes = 2 * coords.itemsize + np.dtype(np.int32).itemsize
@@ -277,7 +286,8 @@ def assign_points(
     points
         Device tensor of shape ``(N, 2)`` or flat interleaved ``(2N,)``.
         CuPy polygons also accept NumPy coordinates, a points frame, an Arrow
-        dataset, or batches of x/y columns.
+        dataset, or an iterable of batches: ``(N, 2)`` arrays, or tables with
+        ``x`` and ``y`` columns.
     polygons
         :class:`cuspa.Polygons`. Its ``aabbs`` and ``index`` fields are
         populated on first call and reused on subsequent calls.
@@ -324,10 +334,12 @@ def assign_points(
         if isinstance(points, np.ndarray) or module in ("cupy", "torch"):
             points = _as_2d_xy(points)
             rows = len(points)
-        elif hasattr(points, "iloc") and not hasattr(points, "get_partition"):
+        elif hasattr(points, "iloc") and not _points._is_dask(points):
             rows = len(points)
         else:
             rows = getattr(points, "num_rows", None)
+            if not isinstance(rows, int):
+                rows = None  # A column of a frame, or a method.
         if isinstance(out, np.ndarray) and not out.flags.writeable:
             raise ValueError("out must be writable")
         if (
@@ -410,7 +422,8 @@ def overlap_pairs(
     ----------
     points
         Device XY tensor. CuPy polygons also accept NumPy coordinates, a points
-        frame, an Arrow dataset, or batches of x/y columns.
+        frame, an Arrow dataset, or an iterable of batches: ``(N, 2)`` arrays,
+        or tables with ``x`` and ``y`` columns.
     polygons
         :class:`cuspa.Polygons`. The shared uniform-grid index is built on
         first call and reused.
@@ -567,6 +580,8 @@ def _overlap_batches(
     device = coords.device
     with device:
         queue = cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null
+        if isinstance(points, cp.ndarray):
+            queue.wait_event(_caller_work(cp))
         with queue:
             polygons.ensure_index(stream=stream)
         budget = _workspace_bytes(cp)
@@ -584,10 +599,12 @@ def _overlap_batches(
     else:
         blocks = host_points(points, rows=rows, dtype=coords.dtype)
     base = 0
+    size = rows  # Smaller while the device has no room for as many.
+    fitted = 0
     for block in blocks:
         start = 0
         while start < len(block):
-            n = min(rows, len(block) - start)
+            n = min(size, len(block) - start)
             try:
                 with device, queue:
                     pages = _overlap_pages(
@@ -601,8 +618,11 @@ def _overlap_batches(
             except (MemoryError, RuntimeError) as exc:
                 if n == 1 or not _oom(exc):
                     raise
-                rows = n // 2
+                size, fitted = n // 2, 0
                 continue
+            fitted += 1
+            if fitted == _GROW_AFTER:
+                size, fitted = min(rows, 2 * size), 0
             while page is not None:
                 with device, queue:
                     pairs = page.get().astype(np.int64)

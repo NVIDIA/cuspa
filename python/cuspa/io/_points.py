@@ -15,37 +15,118 @@ def _pandas(frame):
     return convert() if callable(convert) and hasattr(frame, "iloc") else frame
 
 
-def _delayed(frame):
-    """Return the partitions of a Dask frame, delayed, as ``compute()`` makes them.
+def _is_dask(points):
+    """Tell a Dask frame, not a frame with a column of the name of its method."""
+    return callable(getattr(points, "get_partition", None))
 
-    Not ``get_partition(i)``: a partition computed as the only one of its frame
-    takes the random state and the number of the first.
+
+# The steps of a Dask frame that give each row from that row alone. Dask may leave
+# out columns before them. Before any other step that changes the rows, their
+# order or their partitions, or Dask fails.
+_ROW_STEPS = (
+    *("Projection", "Filter", "Assign", "ColumnsSetter", "RenameFrame", "AsType"),
+    *("Binop", "Unaryop", "Isin", "Between", "IsNa", "NotNull", "Abs", "Round"),
+    *("Clip", "PropertyMap", "FunctionMap", "ArrowStringConversion"),
+)
+# The steps, next to Dask's blockwise ones, whose partitions are computed one at a
+# time for the cost of the partitions that they are made of.
+_PARTITION_STEPS = {
+    *("Repartition", "RepartitionToFewer", "RepartitionToMore", "RepartitionSize"),
+    *("RepartitionDivisions", "RepartitionFreq", "Partitions", "Concat"),
+    *("FromGraph", "DelayedsExpr", "_DelayedExpr"),
+}
+
+
+def _steps(frame):
+    """Say how the partitions of a Dask frame are computed.
+
+    "rows": each row from that row alone, "partitions": one by one, or "whole":
+    together, as for a sort or a merge, where one alone costs as much as all.
     """
     expr, api = getattr(frame, "expr", None), _dask_api()
     if expr is None or api is None:
-        return frame.to_delayed()
-    # With few columns to read, Dask joins small files before the steps on them,
-    # which changes the answer of a step where the files differ in their types.
-    # Only a read through Arrow's filesystem joins the files of a whole frame too.
-    joined = getattr(api[2], "ReadParquetPyarrowFS", None)
-    if joined is not None and any(True for _ in expr.find_operations(joined)):
-        return frame.to_delayed()
-    return frame.simplify().to_delayed(optimize_graph=False)
+        return "partitions"
+    _expr, accessor, parquet, _ = api
+    kinds = [getattr(_expr, name, None) for name in _ROW_STEPS]
+    kinds += [getattr(accessor, name, None) for name in _ROW_STEPS]
+    kinds = tuple(kind for kind in kinds if kind is not None)
+    steps = list(expr.walk())
+    # Dask reads a file by one of these. The one through Arrow's filesystem joins
+    # small files, which changes the answer of a step where their types differ.
+    read = getattr(parquet, "ReadParquetFSSpec", ())
+    if type(expr) is getattr(parquet, "ReadParquetPyarrowFS", None) or all(
+        isinstance(step, (*kinds, read)) or type(step).__name__ == "_DelayedExpr"
+        for step in steps
+    ):
+        return "rows"
+    blockwise = getattr(_expr, "Blockwise", ())
+    if all(
+        isinstance(step, blockwise) or type(step).__name__ in _PARTITION_STEPS
+        for step in steps
+    ):
+        return "partitions"
+    return "whole"
 
 
-def _partitions(frame):
-    """Yield the rows of a frame as pandas, one partition at a time."""
-    if hasattr(frame, "get_partition"):
-        return (_pandas(part.compute()) for part in _delayed(frame))
-    return (_pandas(frame),)
+def _select(part, columns):
+    """Return ``columns`` of a computed frame."""
+    missing = [name for name in columns if name not in part.columns]
+    if missing:
+        raise ValueError(f"point tables must contain {missing[0]!r} columns")
+    return part[list(columns)]
 
 
-def _computed(frame):
-    """Return the rows of a Dask frame as pandas, each partition computed once."""
+def _delayed(frame, columns):
+    """Return ``columns`` of the partitions of a Dask frame, as ``compute()`` makes them.
+
+    Not ``get_partition(i)``: a partition computed as the only one of its frame
+    takes the random state and the number of the first. And not of
+    ``frame[columns]``, but for steps on single rows: Dask sorts, splits and joins
+    partitions by what it reads of them.
+    """
+    if _steps(frame) == "rows" and set(columns) <= set(frame.columns):
+        # Unlike compute(), do not join the small files of so few columns: this
+        # changes the answer of a step where the files differ in their types.
+        return frame[list(columns)].simplify().to_delayed(optimize_graph=False)
+    from dask import delayed
+
+    select = delayed(_select, pure=False)
+    return [select(part, columns) for part in frame.to_delayed()]
+
+
+def _partitions(frame, columns):
+    """Yield ``columns`` of a frame as pandas, one partition at a time."""
+    if not _is_dask(frame):
+        return (_pandas(_select(frame, columns)),)
+    if _steps(frame) == "whole":
+        return (_pandas(_computed(frame, columns)),)
+    return (_pandas(part.compute()) for part in _delayed(frame, columns))
+
+
+def _computed(frame, columns):
+    """Return ``columns`` of a Dask frame as pandas, each partition computed once."""
     import dask
 
+    if _steps(frame) == "whole":
+        # Only compute() itself gives its order of the rows that a sort finds equal.
+        return _pandas(_select(frame.compute(), columns))
     join, options = frame.__dask_postcompute__()
-    return _pandas(join(list(dask.compute(*_delayed(frame))), *options))
+    return _pandas(join(list(dask.compute(*_delayed(frame, columns))), *options))
+
+
+def _settled(frame, columns):
+    """Compute a Dask frame that is costly to read by partition, or twice.
+
+    So is one of which Dask lists no columns, as under some filters: only the
+    computed frame tells them.
+    """
+    if not _is_dask(frame):
+        return frame
+    if not len(frame.columns):
+        return _pandas(frame.compute())
+    if set(columns) <= set(frame.columns) and _steps(frame) == "whole":
+        return _computed(frame, columns)
+    return frame
 
 
 def _string_gene(schema, name):
@@ -81,15 +162,21 @@ def _read_batches(source, columns, rows, **options):
 
 def host_points(points, *, rows, dtype, buffers=None):
     """Yield contiguous XY slices in polygon precision, in source order."""
-    if hasattr(points, "get_partition"):
-        batches = _partitions(points[["x", "y"]])
+    if _is_dask(points):
+        if len(points.columns):
+            _select(points, ("x", "y"))  # Name a missing column before any work.
+        batches = _partitions(points, ("x", "y"))
     elif callable(getattr(points, "scanner", None)):
         batches = _read_batches(
             points, list(_point_columns(points.schema).values()), rows
         )
     elif callable(getattr(points, "to_batches", None)):
         batches = points.to_batches()
-    elif isinstance(points, np.ndarray) or hasattr(points, "columns"):
+    elif isinstance(points, np.ndarray):
+        if points.ndim == 1 and points.size % 2 == 0:
+            points = points.reshape(-1, 2)
+        batches = (points,)
+    elif hasattr(points, "columns"):
         batches = (points,)
     else:
         batches = points
@@ -101,10 +188,14 @@ def host_points(points, *, rows, dtype, buffers=None):
 def _slices(batch, rows, dtype, buffers):
     array = isinstance(batch, np.ndarray)
     if array:
-        if batch.ndim == 1 and batch.size % 2 == 0:
-            batch = batch.reshape(-1, 2)
+        if batch.ndim == 1:
+            # Two such arrays are x and y as often as two interleaved batches.
+            raise ValueError(
+                "a batch is an (N, 2) array or a table with 'x' and 'y' columns, "
+                "not a one-dimensional array: stack x and y with numpy.stack"
+            )
         if batch.ndim != 2 or batch.shape[1] != 2:
-            raise ValueError("expected (N, 2) coordinates or a flat interleaved array")
+            raise ValueError("expected (N, 2) coordinates")
         if batch.dtype.kind not in "fiu":
             raise TypeError("point coordinates must be numeric")
         total = len(batch)
@@ -604,7 +695,7 @@ def _row_groups(points, gene_column=None):
     propagate.
     """
     dataset = callable(getattr(points, "scanner", None))
-    if not dataset and not hasattr(points, "get_partition"):
+    if not dataset and not _is_dask(points):
         # A pandas frame has no files behind it and may come without pyarrow.
         return None
     try:
@@ -661,23 +752,32 @@ def _planned(points, gene_column, *, dataset):
         whole = ds.scalar(True)  # noqa: FBT003 - Arrow takes the value by position
         if not all(f.partition_expression.equals(whole) for f in (points, *fragments)):
             return None
+        fmt = plain
         if gene_column is not None:
             # The names are read as the codes of each row group's dictionary.
             options = ds.ParquetReadOptions(dictionary_columns=[gene_column])
             fmt = ds.ParquetFileFormat(read_options=options)
-            fresh = []
-            for fragment in fragments:
-                if fragment.filesystem is None:
-                    return None
-                again = fmt.make_fragment(fragment.path, fragment.filesystem)
-                # A file written again since the dataset read it is left to the
-                # scan of the dataset, which reports it.
-                if not again.metadata.equals(fragment.metadata):
-                    return None
-                # A subset reads its row groups in file order.
-                ids = [group.id for group in fragment.row_groups]
-                fresh.append(again.subset(row_group_ids=ids))
-            fragments = fresh
+        fresh = []
+        for fragment in fragments:
+            if fragment.filesystem is None:
+                return None
+            again = fmt.make_fragment(fragment.path, fragment.filesystem)
+            # A file written again since the dataset read it is left to the scan
+            # of the dataset, which reports it. So is one that a plain format does
+            # not open: a format hides the keys of encrypted files, and is equal
+            # to one without them.
+            try:
+                same = again.metadata.equals(fragment.metadata)
+            except FileNotFoundError:
+                raise
+            except OSError:
+                return None
+            if not same:
+                return None
+            # A subset reads its row groups in file order.
+            ids = [group.id for group in fragment.row_groups]
+            fresh.append(again.subset(row_group_ids=ids))
+        fragments = fresh
     else:
         import pandas as pd
 

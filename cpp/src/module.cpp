@@ -21,10 +21,10 @@ void* allocate_scratch(std::size_t bytes, cudaStream_t stream) {
   if (err == cudaErrorMemoryAllocation) {
     (void)cudaGetLastError();
     {
+      // A Python error leaves the call: it may be the KeyboardInterrupt of a
+      // signal, which Python reports once.
       nb::gil_scoped_acquire guard;
-      try {
-        nb::module_::import_("cuspa._memory").attr("release_cached_blocks")();
-      } catch (const nb::python_error&) {}
+      nb::module_::import_("cuspa._memory").attr("release_cached_blocks")();
     }
     err = cudaMallocAsync(&ptr, bytes, stream);
   }

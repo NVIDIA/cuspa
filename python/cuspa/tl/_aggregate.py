@@ -22,7 +22,7 @@ from .._types import (
     _require_stream,
 )
 from ..io import _points, _staging
-from ._assign import _as_2d_xy, _empty_int32_like, _oom, assign_points
+from ._assign import _as_2d_xy, _caller_work, _empty_int32_like, _oom, assign_points
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -33,6 +33,9 @@ if TYPE_CHECKING:
 _INT32_MAX = 2**31 - 1
 # Batches of row groups that one reduction counts on the device.
 _STAGED_BATCHES = 4
+# Device points of a batch however little memory is free: a pool may hold more than
+# it says, and a batch that finds no room is halved.
+_DEVICE_ROWS = 1 << 20
 
 
 class _HostMemoryError(MemoryError):
@@ -242,12 +245,13 @@ def _bounded_pairs(batches, coords):
         if genes.shape != (len(xy),):
             raise ValueError("gene_ids length must equal number of points")
         free = _gpu_free_bytes(cp)
-        rows = max(1, min(_INT32_MAX, free // 128))
-        budget = free
-        if host:
-            rows = min(rows, 1 << 20)
+        rows = free // 128
+        rows = max(1, min(rows, 1 << 20)) if host else max(_DEVICE_ROWS, rows)
+        rows = min(_INT32_MAX, rows)
         for start in range(0, max(1, len(xy)), rows):
-            yield xy[start : start + rows], genes[start : start + rows], budget
+            yield xy[start : start + rows], genes[start : start + rows], free
+        # Release the batch before the caller's iterable makes the next.
+        del points, genes, xy
 
 
 def _host_csr(shape, first, replay):
@@ -615,7 +619,7 @@ def aggregate_to_cells(
         raise ValueError("num_cells must fit in int32")
 
     names = replay = None
-    frame = hasattr(batches, "iloc") or hasattr(batches, "get_partition")
+    frame = hasattr(batches, "iloc") or _points._is_dask(batches)
     tabular = frame or callable(getattr(batches, "scanner", None))
     if num_genes is not None or not tabular:
         if (
@@ -629,6 +633,7 @@ def aggregate_to_cells(
     if tabular:
         from ..io._spatialdata import _transcript_source
 
+        batches = _points._settled(batches, ("x", "y", gene_column))
         if frame and gene_column not in batches.columns:
             raise ValueError(f"points must contain gene column {gene_column!r}")
         # Parquet-backed points are read by row group where a plan says how,
@@ -659,19 +664,23 @@ def aggregate_to_cells(
             points, ids, polygons, num_genes, num_cells=num_cells, stream=stream
         )
 
-    with (
-        coords.device,
-        cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null,
-    ):
+    queue = cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null
+    with coords.device:
+        # The current stream may still compute the batches that the caller made.
+        queue.wait_event(_caller_work(cp))
+    with coords.device, queue:
         # Keep the first batch for iterables that can only be consumed once.
         first = next(source, None)
         if first is None:
             if names is None:
                 raise ValueError("batches must contain at least one transcript batch")
             first = (np.empty((0, 2), coords.dtype), np.empty(0, np.int32))
-        bounded = _bounded_pairs(chain((first,), source), coords)
-        host_result = isinstance(first[0], np.ndarray)
-        del first
+        points, ids = first  # Once: a pair may be an iterator.
+        host_result = isinstance(points, np.ndarray)
+        # The iterator of a tuple lets go of it at its end, and chain() does not.
+        first = iter(((points, ids),))
+        del points, ids
+        bounded = _bounded_pairs(chain(first, source), coords)
         shape = (num_cells, num_genes)
 
         prior = accumulator = None
@@ -693,6 +702,7 @@ def aggregate_to_cells(
                     accumulator = _merge_csr(accumulator, chunk, stream=stream)
                     del chunk
                     rows += len(points)
+                    del batch, points, ids
                     continue
                 counts = _merge_csr(prior, accumulator, stream=stream)
             except (MemoryError, RuntimeError) as error:
@@ -727,6 +737,7 @@ def aggregate_to_cells(
                     if not _oom(error) or len(points) <= 1:
                         raise
                 else:
+                    del points, ids
                     yield partial
                     del partial
                     continue
@@ -742,9 +753,9 @@ def aggregate_to_cells(
         # Transfer completed reductions before the next GPU batch. The failing
         # operation did not change its inputs; retry only an unfinished batch.
         if batch is not None and chunk is None:
-            bounded = chain((batch,), bounded)
+            bounded = chain(iter((batch,)), bounded)
         retained = [p for p in (prior, accumulator, chunk) if p is not None]
-        prior = accumulator = chunk = batch = None
+        prior = accumulator = chunk = batch = points = ids = None
 
         def remaining():
             while retained:

@@ -8,7 +8,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ._geoarrow import from_geopandas
-from ._points import _computed, _parquet_source, _partitions, _string_gene
+from ._points import (
+    _computed,
+    _is_dask,
+    _parquet_source,
+    _partitions,
+    _settled,
+    _string_gene,
+)
 
 if TYPE_CHECKING:
     from .._types import Polygons
@@ -76,6 +83,18 @@ def from_spatialdata(sdata: Any, shape_key: str, *, dtype: Any = None) -> Polygo
     return from_geopandas(gdf, dtype=dtype)
 
 
+def _as_genes(column):
+    """Return a gene column with an Arrow dictionary as pandas categories."""
+    import pandas as pd
+
+    if isinstance(column.dtype, pd.ArrowDtype):
+        import pyarrow as pa
+
+        if pa.types.is_dictionary(column.dtype.pyarrow_dtype):
+            return column.astype("category")
+    return column
+
+
 def _gene_categories(frame, column):
     import pandas as pd
 
@@ -83,8 +102,8 @@ def _gene_categories(frame, column):
     categorical = True
     # The categories that Dask states may be those of the first partition alone,
     # or none. A frame, as Dask fails to read one column after categorize().
-    for part in _partitions(frame[[column]]):
-        genes = part[column]
+    for part in _partitions(frame, (column,)):
+        genes = _as_genes(part[column])
         if isinstance(genes.dtype, pd.CategoricalDtype):
             listed.update(dict.fromkeys(genes.cat.categories))
         else:
@@ -143,6 +162,9 @@ def _transcript_source(pts, gene_column, dtype):
                     genes.dictionary.cast(pa.string()), value_set=vocabulary
                 )
                 ids = pc.take(lookup, genes.indices)
+                unknown = pc.and_(pc.is_null(lookup), pc.is_valid(genes.dictionary))
+                if pc.any(pc.take(unknown, genes.indices)).as_py():
+                    raise ValueError("genes changed while reading the dataset")
                 if ids.null_count:
                     ids = pc.fill_null(ids, -1)
                 xy = np.empty((len(batch), 2), dtype=dtype)
@@ -163,15 +185,21 @@ def _transcript_source(pts, gene_column, dtype):
             columns.append(gene_column)
 
     def batches():
-        for frame in _partitions(pts[columns]):
+        for frame in _partitions(pts, columns):
             for start in range(0, max(1, len(frame)), 1 << 20):
                 part = frame.iloc[start : start + (1 << 20)]
                 xy = np.empty((len(part), 2), dtype=dtype)
                 xy[:, 0], xy[:, 1] = part["x"], part["y"]
                 ids = None
                 if categories is not None:
-                    gene = pd.Categorical(part[gene_column]).set_categories(categories)
-                    ids = gene.codes.astype(np.int32, copy=False)
+                    held = pd.Categorical(_as_genes(part[gene_column]))
+                    ids = held.set_categories(categories).codes
+                    ids = ids.astype(np.int32, copy=False)
+                    if ((ids < 0) & (held.codes >= 0)).any():
+                        raise ValueError(
+                            "genes changed between two reads of the points frame, "
+                            "as in a random step without a seed: call persist() first"
+                        )
                 yield xy, ids
 
     return batches, None if categories is None else [str(x) for x in categories]
@@ -257,7 +285,9 @@ def transcripts_from_spatialdata(
         dtype = cp.float32
 
     pts = sdata[points_key]
-    if hasattr(pts, "get_partition"):
+    if _is_dask(pts) and not len(pts.columns):
+        pts = _settled(pts, ())
+    if _is_dask(pts):
         # Parquet-backed points are read by row group where a plan says how:
         # before Dask counts the rows, for which it computes a filtered frame once.
         gene = (
@@ -275,7 +305,7 @@ def transcripts_from_spatialdata(
         files = _parquet_source(pts) is not None
         if not files and {"x", "y"} <= set(pts.columns):
             columns = dict.fromkeys(("x", "y") if gene is None else ("x", "y", gene))
-            pts = _computed(pts[list(columns)])
+            pts = _computed(pts, tuple(columns))
         batches, names = _transcript_source(pts, gene_column, dtype)
         xy = cp.empty((len(pts["x"]), 2), dtype=dtype)
         ids = None if names is None else cp.empty(len(xy), dtype=cp.int32)
@@ -292,7 +322,7 @@ def transcripts_from_spatialdata(
         if stop != len(xy):
             raise ValueError("number of points changed while reading the points frame")
         return Transcripts(xy, ids, names)
-    if hasattr(pts, "compute"):
+    if callable(getattr(pts, "compute", None)):
         pts = pts.compute()
 
     if "x" not in pts.columns or "y" not in pts.columns:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
 
 import numpy as np
@@ -39,10 +40,10 @@ def _collect_host(chunks, dtype, tail=(), *, size=None, out=None):
 
 
 def _gpu_free_bytes(cp) -> int:
-    """Estimate available GPU memory, accounting for an active CuPy MemoryPool."""
+    """Estimate available GPU memory, accounting for an active CuPy memory pool."""
     free, _ = cp.cuda.runtime.memGetInfo()
     pool = getattr(cp.cuda.get_allocator(), "__self__", None)
-    if isinstance(pool, cp.cuda.MemoryPool):
+    if isinstance(pool, (cp.cuda.MemoryPool, cp.cuda.MemoryAsyncPool)):
         free += pool.free_bytes()
         if limit := pool.get_limit():
             free = min(free, max(0, limit - pool.used_bytes()))
@@ -50,12 +51,20 @@ def _gpu_free_bytes(cp) -> int:
 
 
 def release_cached_blocks() -> None:
-    """Return unused framework blocks before retrying a native scratch allocation."""
+    """Return unused framework blocks before retrying a native scratch allocation.
+
+    A framework that fails to is passed over. Any other error reaches the caller,
+    such as the ``KeyboardInterrupt`` of a signal that arrives meanwhile.
+    """
     if (cp := sys.modules.get("cupy")) is not None:
         default = cp.get_default_memory_pool()
         active = getattr(cp.cuda.get_allocator(), "__self__", None)
+        pools = [default]
         if active is not default and hasattr(active, "free_all_blocks"):
-            active.free_all_blocks()
-        default.free_all_blocks()
+            pools.insert(0, active)
+        for pool in pools:
+            with contextlib.suppress(cp.cuda.runtime.CUDARuntimeError):
+                pool.free_all_blocks()
     if (torch := sys.modules.get("torch")) is not None and torch.cuda.is_initialized():
-        torch.cuda.empty_cache()
+        with contextlib.suppress(RuntimeError):
+            torch.cuda.empty_cache()
