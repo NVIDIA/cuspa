@@ -509,3 +509,56 @@ def test_pair_batches_grow_again_after_a_short_shortage(monkeypatch):
     assert sizes[:2] == [4096, 104]
     assert sizes[-3:-1] == [4096, 4096], sizes
     assert len(sizes) < 50
+
+
+@pytest.mark.parametrize("genes", ["same", "different", "mixed", "missing"])
+def test_the_loader_reads_categorical_files_once(tmp_path, monkeypatch, genes):
+    table = _table(2400)
+    lists = [["Z", "b", "a", "c", "d"], ["d", "Y", "c", "b", "a"]]
+    parts = []
+    for i in range(12):
+        part = table.iloc[200 * i : 200 * (i + 1)].copy()
+        names = lists[i % 2 if genes == "different" else 0]
+        if genes == "missing":
+            part.loc[part.index[::3], "feature_name"] = None
+        if genes != "mixed" or i % 2:
+            part["feature_name"] = pd.Categorical(part["feature_name"], names)
+        part.to_parquet(tmp_path / f"part.{i:02}.parquet")
+        parts.append(part)
+    expected = pd.concat(parts)
+    points = dd.read_parquet(tmp_path)
+    reads = []
+    delayed = cs.io._points._delayed
+
+    def counted(frame, columns):
+        reads.append(tuple(columns))
+        return delayed(frame, columns)
+
+    monkeypatch.setattr(cs.io._points, "_delayed", counted)
+    tx = transcripts_from_spatialdata({"t": points}, "t")
+    assert reads == [("x", "y", "feature_name")]
+    np.testing.assert_array_equal(tx.xy.get(), expected[["x", "y"]])
+    named = [tx.gene_names[i] if i >= 0 else None for i in tx.gene_ids.get()]
+    assert named == [None if pd.isna(g) else g for g in expected["feature_name"]]
+    # Declared names stay in their order; next to text only those that occur count.
+    order = {"different": [*lists[0], "Y"], "mixed": ["a", "b", "c", "d"]}
+    assert tx.gene_names == order.get(genes, lists[0])
+    csr = cs.tl.aggregate_to_cells(points, _polygons())
+    assert csr.gene_names == tx.gene_names
+
+
+def test_partitions_of_files_are_computed_side_by_side(tmp_path, monkeypatch):
+    import dask
+
+    table = _table().astype({"feature_name": "category"})
+    points = dd.read_parquet(_write(tmp_path, table, files=12))
+    sizes, compute = [], dask.compute
+
+    def counted(*parts, **options):
+        sizes.append(len(parts))
+        return compute(*parts, **options)
+
+    monkeypatch.setattr(dask, "compute", counted)
+    monkeypatch.setattr(cs.io._points, "_PARTITIONS_AT_ONCE", 5, raising=False)
+    transcripts_from_spatialdata({"t": points}, "t")
+    assert sizes == [5, 5, 2]

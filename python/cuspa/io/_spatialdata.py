@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ._geoarrow import from_geopandas
@@ -95,24 +96,87 @@ def _as_genes(column):
     return column
 
 
-def _gene_categories(frame, column):
+def _encoded(part, gene_column, dtype):
+    """Return the coordinates of a pandas frame, and its genes as codes of names.
+
+    Returns ``(xy, codes, genes)``, where the genes are as of :func:`_listed`.
+    """
+    import numpy as np
     import pandas as pd
 
-    listed, seen = {}, {}
-    categorical = True
+    xy = np.empty((len(part), 2), dtype=dtype)
+    xy[:, 0], xy[:, 1] = part["x"], part["y"]
+    if gene_column is None:
+        return xy, None, None
+    genes = _as_genes(part[gene_column])
+    held = pd.Categorical(genes)
+    return xy, held.codes.astype(np.int32, copy=False), _listed(genes, held)
+
+
+def _listed(genes, held):
+    """Return the names of a gene column, the places of those that occur, and its kind.
+
+    The kind tells whether the column lists its names. They are then all of the
+    list, in its order.
+    """
+    import numpy as np
+    import pandas as pd
+
+    counts = np.bincount(held.codes.astype(np.int64) + 1, minlength=1)
+    categorical = isinstance(genes.dtype, pd.CategoricalDtype)
+    return held.categories, counts[1:].nonzero()[0], categorical
+
+
+class _Names:
+    """Genes of partitions that each number their own names."""
+
+    def __init__(self):
+        self._ids = {}  # by name, in the order in which the partitions list them
+        self._used = set()
+        self._text = False
+        self._last = None
+
+    def add(self, names, used, categorical):
+        """Take the genes of a partition; return the id of each of its names."""
+        import numpy as np
+
+        if self._last is None or not names.equals(self._last[0]):
+            ids = [self._ids.setdefault(name, len(self._ids)) for name in names]
+            self._last = names, np.asarray(ids, np.int32)
+        ids = self._last[1]
+        self._text |= not categorical
+        self._used.update(ids[used])
+        return ids
+
+    def finish(self):
+        """Return the names of the result, and the place of each id among them."""
+        import numpy as np
+        import pandas as pd
+
+        names = pd.Index(list(self._ids))
+        if not self._text:
+            # Listed names keep their order, also those that no row has.
+            return names, np.arange(len(names), dtype=np.int32)
+        # Next to partitions of text, the names that occur count, as in one of text.
+        used = names[sorted(self._used)]
+        names = pd.Categorical(used).categories
+        return names, names.get_indexer(list(self._ids)).astype(np.int32)
+
+
+def _gene_categories(frame, column):
     # The categories that Dask states may be those of the first partition alone,
     # or none. A frame, as Dask fails to read one column after categorize().
-    for part in _partitions(frame, (column,)):
-        genes = _as_genes(part[column])
-        if isinstance(genes.dtype, pd.CategoricalDtype):
-            listed.update(dict.fromkeys(genes.cat.categories))
-        else:
-            categorical = False
-        seen.update(dict.fromkeys(genes.dropna().unique()))
-        del part, genes
-    # Categorical partitions retain declared order, including unused categories.
-    # Next to partitions of text, the names that occur count, as in one of text.
-    return pd.Index(listed) if categorical else pd.Categorical(list(seen)).categories
+    found = _Names()
+    for genes in _partitions(frame, (column,), partial(_part_genes, column=column)):
+        found.add(*genes)
+    return found.finish()[0]
+
+
+def _part_genes(part, column):
+    import pandas as pd
+
+    genes = _as_genes(part[column])
+    return _listed(genes, pd.Categorical(genes))
 
 
 def _transcript_source(pts, gene_column, dtype):
@@ -173,8 +237,6 @@ def _transcript_source(pts, gene_column, dtype):
 
         return batches, names
 
-    import pandas as pd
-
     columns = ["x", "y"]
     if "x" not in pts.columns or "y" not in pts.columns:
         raise ValueError("points must have 'x' and 'y' columns")
@@ -183,26 +245,60 @@ def _transcript_source(pts, gene_column, dtype):
         categories = _gene_categories(pts, gene_column)
         if gene_column not in columns:
             columns.append(gene_column)
+    encode = partial(
+        _encoded, gene_column=None if categories is None else gene_column, dtype=dtype
+    )
 
     def batches():
-        for frame in _partitions(pts, columns):
-            for start in range(0, max(1, len(frame)), 1 << 20):
-                part = frame.iloc[start : start + (1 << 20)]
-                xy = np.empty((len(part), 2), dtype=dtype)
-                xy[:, 0], xy[:, 1] = part["x"], part["y"]
-                ids = None
-                if categories is not None:
-                    held = pd.Categorical(_as_genes(part[gene_column]))
-                    ids = held.set_categories(categories).codes
-                    ids = ids.astype(np.int32, copy=False)
-                    if ((ids < 0) & (held.codes >= 0)).any():
-                        raise ValueError(
-                            "genes changed between two reads of the points frame, "
-                            "as in a random step without a seed: call persist() first"
-                        )
-                yield xy, ids
+        for xy, codes, genes in _partitions(pts, columns, encode):
+            ids = None
+            if categories is not None:
+                # A missing gene, -1, takes the entry appended for it.
+                table = np.append(categories.get_indexer(genes[0]), -1).astype(np.int32)
+                ids = table[codes]
+                if ((ids < 0) & (codes >= 0)).any():
+                    raise ValueError(
+                        "genes changed between two reads of the points frame, "
+                        "as in a random step without a seed: call persist() first"
+                    )
+            for start in range(0, max(1, len(xy)), 1 << 20):
+                rows = slice(start, start + (1 << 20))
+                yield xy[rows], None if ids is None else ids[rows]
 
     return batches, None if categories is None else [str(x) for x in categories]
+
+
+def _file_transcripts(points, gene_column, cp, dtype):
+    """Load points of Parquet files by partition, reading each once."""
+    import numpy as np
+
+    columns = tuple(dict.fromkeys(("x", "y", gene_column or "x")))
+    # Files state their length.
+    xy = cp.empty((len(points["x"]), 2), dtype=dtype)
+    ids = None if gene_column is None else cp.empty(len(xy), dtype=cp.int32)
+    found = _Names()
+    stop = 0
+    encode = partial(_encoded, gene_column=gene_column, dtype=np.dtype(dtype))
+    for coords, codes, genes in _partitions(points, columns, encode):
+        start, stop = stop, stop + len(coords)
+        if stop > len(xy):
+            break
+        xy[start:stop].set(coords)
+        if ids is not None:
+            table = found.add(*genes)
+            if (table != np.arange(len(table))).any():
+                # A missing gene, -1, takes the entry appended for it.
+                codes = np.append(table, np.int32(-1))[codes]
+            ids[start:stop].set(codes)
+    if stop != len(xy):
+        raise ValueError("number of points changed while reading the points frame")
+    if ids is None:
+        return Transcripts(xy, None, None)
+    names, places = found.finish()
+    if (places != np.arange(len(places))).any():
+        # In place: a second array of the ids may not fit the device.
+        cp.take(cp.asarray(np.append(places, np.int32(-1))), ids, out=ids)
+    return Transcripts(xy, ids, [str(name) for name in names])
 
 
 def _staged_transcripts(points, gene_column, cp, dtype):
@@ -277,8 +373,9 @@ def transcripts_from_spatialdata(
     Where the files allow, points read from Parquet into ``float32`` or
     ``float64`` are decoded by row group on worker threads, also under one row
     filter or with scaled coordinates, where a gene column that is read is text.
-    Other points read from Parquet are read by partition. The columns of any
-    other frame are computed once and held in host memory meanwhile.
+    Other points read from Parquet, such as those with a categorical gene column,
+    are read once, a few partitions at a time. The columns of any other frame are
+    computed once and held in host memory meanwhile.
     """
     cp = _require_cupy()
     if dtype is None:
@@ -298,12 +395,12 @@ def transcripts_from_spatialdata(
         staged = _staged_transcripts(pts, gene, cp, dtype)
         if staged is not None:
             return staged
-        # The names, the length and the rows are read one after another. Files
-        # give the same each time, and state their length. Any other frame is
-        # computed once: it may take long, or change, and Dask fails to count
-        # the rows under some filters.
-        files = _parquet_source(pts) is not None
-        if not files and {"x", "y"} <= set(pts.columns):
+        # Files state their length, and are read once, a few partitions at a time.
+        # Any other frame is computed once as a whole: Dask fails to count the
+        # rows under some filters.
+        if {"x", "y"} <= set(pts.columns):
+            if _parquet_source(pts) is not None:
+                return _file_transcripts(pts, gene, cp, dtype)
             columns = dict.fromkeys(("x", "y") if gene is None else ("x", "y", gene))
             pts = _computed(pts, tuple(columns))
         batches, names = _transcript_source(pts, gene_column, dtype)

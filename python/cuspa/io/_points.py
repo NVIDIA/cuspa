@@ -20,6 +20,8 @@ def _is_dask(points):
     return callable(getattr(points, "get_partition", None))
 
 
+# Partitions of files that Dask reads side by side, and that host memory holds.
+_PARTITIONS_AT_ONCE = 8
 # The steps of a Dask frame that give each row from that row alone. Dask may leave
 # out columns before them. Before any other step that changes the rows, their
 # order or their partitions, or Dask fails.
@@ -94,13 +96,38 @@ def _delayed(frame, columns):
     return [select(part, columns) for part in frame.to_delayed()]
 
 
-def _partitions(frame, columns):
-    """Yield ``columns`` of a frame as pandas, one partition at a time."""
-    if not _is_dask(frame):
-        return (_pandas(_select(frame, columns)),)
-    if _steps(frame) == "whole":
-        return (_pandas(_computed(frame, columns)),)
-    return (_pandas(part.compute()) for part in _delayed(frame, columns))
+def _partitions(frame, columns, convert=None):
+    """Yield ``columns`` of a frame as pandas, partition by partition.
+
+    ``convert`` is called on each, for files on the threads that read them, and on
+    a million rows at a time of a frame that is in memory as a whole.
+    """
+    steps = _steps(frame) if _is_dask(frame) else None
+    if steps in (None, "whole"):
+        read = _select if steps is None else _computed
+        part = _pandas(read(frame, columns))
+        step = max(1, len(part)) if convert is None else 1 << 20
+        for start in range(0, max(1, len(part)), step):
+            piece = part.iloc[start : start + step]
+            yield piece if convert is None else convert(piece)
+        return
+    import dask
+
+    parts = _delayed(frame, columns)
+    # Of a step of the caller, Dask computes one partition at a time: it may need
+    # much memory. A read of a few columns of files does not.
+    count = _PARTITIONS_AT_ONCE if steps == "rows" else 1
+    task = dask.delayed(_converted, pure=False)
+    for start in range(0, len(parts), count):
+        tasks = [task(convert, part) for part in parts[start : start + count]]
+        done = list(dask.compute(*tasks))
+        while done:
+            yield done.pop(0)  # Held by the caller alone.
+
+
+def _converted(convert, part):
+    part = _pandas(part)
+    return part if convert is None else convert(part)
 
 
 def _computed(frame, columns):
