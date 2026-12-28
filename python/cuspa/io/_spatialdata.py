@@ -388,9 +388,9 @@ def transcripts_from_spatialdata(
     -----
     Where the files allow, points read from Parquet into ``float32`` or
     ``float64`` are decoded by row group on worker threads, also under one row
-    filter or with scaled coordinates, where a gene column that is read is text.
-    Other points read from Parquet, such as those with a categorical gene column,
-    are read once, a few partitions at a time. The columns of any other frame are
+    filter or with scaled coordinates, where a gene column that is read is text or
+    categories of text. Other points read from Parquet are read once, a few
+    partitions at a time. The columns of any other frame are
     computed once and held in host memory meanwhile.
     """
     cp = _require_cupy()

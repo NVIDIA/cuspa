@@ -108,8 +108,8 @@ operators together. A test is one of:
   `20` and `20.5`, and does not hold `20.3`. A 64-bit integer column takes an
   `int`;
 - `==` or `!=` with a string, `isin` with a list, tuple, set or array of
-  strings, or (for pandas `StringDtype`) `str.startswith` with one string, on a
-  text column.
+  strings, on a column of text or of categories of text, or `str.startswith`
+  with one string on a text column of pandas `StringDtype`.
 
 The number and boolean columns of a mask hold no missing values. cuSpa
 evaluates the mask first, on the columns that it tests, and then reads the row
@@ -151,13 +151,12 @@ raises an error if a step gives other genes the second time, such as
 
 The common cases, and what to write instead:
 
-- A categorical gene column, which is how SpatialData holds a feature key.
-  `aggregate_to_cells` and `transcripts_from_spatialdata` read a frame by
-  partition where they read such a column. So does every call on a frame
-  whose feature key `PointsModel.parse` has turned into categories, until the
-  points are written to a store and read back. `aggregate_to_cells` reads the
-  Arrow dataset of the same files by row group. Its gene names are then the
-  sorted names that occur, where the frame lists its categories.
+- A frame whose feature key `PointsModel.parse` has turned into categories:
+  every call reads it by partition, until the points are written to a store
+  and read back. A store holds the feature key as categories of text, which are
+  read by row group. The gene names of such a frame are its categories, in their
+  order, also those that no row has. Those of an Arrow dataset of the same files
+  are the sorted names that occur.
 - Two steps on a frame: two filters, a filter and a scale, two `assign` calls,
   or a selection of columns. Join the filters into one mask, as in
   `points[first & second]`, and select no columns: cuSpa reads only the ones

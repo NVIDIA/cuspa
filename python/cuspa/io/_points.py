@@ -486,6 +486,7 @@ class RowGroups(NamedTuple):
     columns: dict  # x, y and gene as Arrow expressions of the stored columns
     dtype: np.dtype  # of x and y as stored
     gene: bool  # whether a gene column is read
+    listed: bool = False  # whether every name of the dictionaries counts as a gene
 
     def read(self, i, columns=None):
         """Read row group ``i``: x, y and gene, or ``columns`` of all its rows."""
@@ -501,7 +502,19 @@ class RowGroups(NamedTuple):
             use_threads=False,
             fragment_scan_options=dataset.ParquetFragmentScanOptions(pre_buffer=ahead),
         )
-        return table if mask is None else table.filter(mask)
+        if mask is None:
+            return table
+        if not self.listed:
+            return table.filter(mask)
+        # The names count of the chunks too from which the filter keeps no row.
+        import pyarrow as pa
+
+        kept, start = [], 0
+        for chunk in table["gene"].chunks:
+            kept.append(chunk.filter(mask.slice(start, len(chunk))))
+            start += len(chunk)
+        others = {k: table[k].filter(mask) for k in table.column_names if k != "gene"}
+        return pa.table(others | {"gene": pa.chunked_array(kept, table["gene"].type)})
 
 
 def _arrow(step, frame, known, columns, steps):
@@ -509,9 +522,9 @@ def _arrow(step, frame, known, columns, steps):
 
     Arrow gives what pandas gives for these steps over columns of ``frame``:
     a boolean column; a column of numbers compared with a number its type
-    holds; a float column times a number; a string column under ``isin(names)``,
-    ``==`` / ``!=``, or (for ``StringDtype``) ``str.startswith(text)``; and
-    tests joined with ``&``, ``|`` and ``~``. ``known`` holds the stored names,
+    holds; a float column times a number; a string or categorical column under
+    ``isin(names)``, ``==`` / ``!=``, or (for ``StringDtype``)
+    ``str.startswith(text)``; and tests joined with ``&``, ``|`` and ``~``. ``known`` holds the stored names,
     the schema of the files and the dtypes of the frame. ``columns`` takes the
     stored name of each number or boolean column that a step reads: pandas and
     Arrow answer its test alike only where no value is missing. ``steps`` is an
@@ -519,6 +532,7 @@ def _arrow(step, frame, known, columns, steps):
     """
     import operator
 
+    import pandas as pd
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.dataset as ds
@@ -603,7 +617,11 @@ def _arrow(step, frame, known, columns, steps):
         return None
 
     # String column: match pandas 2/3 null semantics for StringDtype and object.
-    mode = _string_null_mode(dtype)
+    # Categories of text are tested as text: a missing one equals no name.
+    categorical = isinstance(dtype, pd.CategoricalDtype)
+    if categorical and pa.types.is_dictionary(held):
+        held = held.value_type
+    mode = "category" if categorical else _string_null_mode(dtype)
     if mode is not None and held in (pa.string(), pa.large_string()):
         # A gene column is read as a dictionary. The tests are of its names.
         field = field.cast(pa.string())
@@ -616,7 +634,7 @@ def _arrow(step, frame, known, columns, steps):
             ):
                 return field.isin(pa.array(list(names), pa.string()))
         elif (
-            mode != "object"
+            mode in ("na", "nan")
             and name == "FunctionMap"
             and operands[1:3] == ["str", "startswith"]
         ):
@@ -702,8 +720,12 @@ def _row_masks(plan, keep, tested):
 
     with ThreadPoolExecutor(max(1, pa.cpu_count())) as pool:
         masks = list(pool.map(mask, range(len(plan.rows))))
-    # A row group from which no row stays is not read, whatever it holds.
+    # A row group from which no row stays is not read, but for the names it lists.
     kept = [i for i, m in enumerate(masks) if m.true_count]
+    if plan.listed:
+        if not kept:
+            raise _Unsupported("the row filter keeps no row")
+        kept = range(len(masks))
     pieces = [plan.pieces[i] for i in kept]
     rows = [masks[i].true_count for i in kept]
     # A mask of billions of rows is large: none where every row stays.
@@ -743,6 +765,7 @@ def _planned(points, gene_column, *, dataset):
     keep = None
     tested = []
     scale = {}
+    listed = False
     if dataset:
         # A dataset with reading options of its own is left to its scan.
         plain = ds.ParquetFileFormat()
@@ -811,10 +834,12 @@ def _planned(points, gene_column, *, dataset):
         import pandas as pd
 
         below, expr, mask, scale = _unwrap_dask_step(points)
-        # Only text is read as codes. The frame names any other gene by its categories.
+        # Text and categories of text are read as codes. The categories of a
+        # partition are the dictionaries of its row groups, in their order.
         dtypes = points.dtypes
         gene = dtypes.get(gene_column)
-        if gene_column is not None and not isinstance(gene, pd.StringDtype):
+        listed = isinstance(gene, pd.CategoricalDtype)
+        if gene_column is not None and not (listed or isinstance(gene, pd.StringDtype)):
             return None
         discovered = _parquet_source(below, dictionary=gene_column)
         if discovered is None:
@@ -822,6 +847,8 @@ def _planned(points, gene_column, *, dataset):
         fragments = discovered.fragments
         source = {axis: discovered.aliases.get(axis, axis) for axis in "xy"}
         schema = fragments[0].metadata.schema.to_arrow_schema()
+        if listed and not pa.types.is_dictionary(schema.field(gene_column).type):
+            return None
         known = discovered.aliases, schema, dtypes
         if mask is not None:
             # Dask moves no filter into such a read: pandas tests every row.
@@ -876,6 +903,10 @@ def _planned(points, gene_column, *, dataset):
             if group.num_rows:
                 pieces.append((fragment, group.id))
                 rows.append(group.num_rows)
+            elif listed:
+                return None  # Its names are listed all the same.
+    if listed and not rows:
+        return None
     # A source of many small row groups is read faster as before: a dataset
     # in one scan, and a filtered or scaled frame by its partitions, where
     # pandas reads a row the faster without its name.
@@ -900,5 +931,6 @@ def _planned(points, gene_column, *, dataset):
     columns = {axis: ds.field(source[axis]) for axis in "xy"} | scale
     if gene_column is not None:
         columns["gene"] = ds.field(gene_column)
-    plan = RowGroups(pieces, rows, None, columns, dtype, gene_column is not None)
+    gene = gene_column is not None
+    plan = RowGroups(pieces, rows, None, columns, dtype, gene, listed)
     return plan if keep is None else _row_masks(plan, keep, sorted(set(tested)))

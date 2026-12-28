@@ -527,7 +527,9 @@ RESULTS = [  # at the small sizes, and some in one batch, as cuspa ships them
     *near("located", "parsed", "times-numpy affine swapped other-frame"),
     *near("located", "keyed", NAMED + " times-tenth"),
     *cases("pages large odd-names null-names", "split", NAMED),
-    *near("category", "whole", NAMED),
+    *cases("category", "whole", NAMED + " not-ge ne equal times-tenth"),
+    *cases("category", "split paired listed one element", NAMED),
+    *cases("category", "whole", FEW + " not-listed", "host", **HOSTED),
     *near("mixed-gene", "whole", FEW + " not-listed"),
     # A frame lists no category of an Arrow dictionary without pandas metadata.
     *cases("dictionary", "whole", FEW + " not-listed"),
@@ -677,9 +679,13 @@ READERS = [
     *cases("text", "whole", "policy", "ample", sizes=_readers.AMPLE, reader=ROW_GROUPS),
     *cases("text", "whole", "policy", sizes=_readers.NAMES, **BEFORE, named=ROW_GROUPS),
     *cases("text", "directory", "nothing", **BEFORE),
-    # Names that the row groups do not give: the categories of a frame, and
-    # those of a dataset whose filter tests their text.
-    *cases("category", "whole", FEW, **UNNAMED),
+    # Categories of text, as the dictionaries of the row groups list them, but
+    # for a test of their beginning, or where no row says what they are.
+    *cases("category dictionary", "whole split", FEW, reader=ROW_GROUPS),
+    *cases("category", "element", "plain not-listed equal", reader=ROW_GROUPS),
+    *cases("category", "whole", "not-starts", **BEFORE),
+    # Names that the row groups do not give: those of a dataset whose filter
+    # tests their text.
     *cases("text", "directory", "not-starts", **UNNAMED),
 ]
 

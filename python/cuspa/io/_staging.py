@@ -93,6 +93,9 @@ class Stage(contextlib.AbstractContextManager):
         self.stream = cp.cuda.get_current_stream()
         # The flags of the gene ids that rows refer to.
         self._seen = cp.zeros(0, cp.uint8)
+        # The gene ids that the row groups list, in source order, and their flags.
+        self._listed = []
+        self._known = np.zeros(0, bool)
         total = sum(plan.rows)
         # A batch holds whole row groups, and a small table is one batch.
         self.batch_rows = max([min(_BATCH_ROWS, total), *plan.rows, 1])
@@ -225,6 +228,12 @@ class Stage(contextlib.AbstractContextManager):
                 # hold the error, and the error this frame with its arrays.
                 reads.clear()
                 raise Unreadable from error
+            if plan.listed:
+                self._list(segments)
+                segments = [part for part in segments if part[0]]
+                if not rows:
+                    self.free.put(slot)
+                    continue
             if filled + rows > len(device[0]):
                 yield [column[:filled] for column in device], parts
                 filled, parts = 0, []
@@ -243,6 +252,18 @@ class Stage(contextlib.AbstractContextManager):
             parts += segments
         if filled:
             yield [column[:filled] for column in device], parts
+
+    def _list(self, segments):
+        """Note the names that the dictionaries of a batch add to the list."""
+        if len(self._names) > len(self._known):
+            grown = np.zeros(2 * len(self._names), bool)
+            grown[: len(self._known)] = self._known
+            self._known = grown
+        for _, ids in segments:
+            ids = ids[ids >= 0]  # A dictionary may hold a missing name.
+            fresh = ids[~self._known[ids]]
+            self._known[fresh] = True
+            self._listed += dict.fromkeys(fresh.tolist())
 
     def gene_ids(self, codes, parts, out):
         """Map the dictionary codes of a batch to ids of the name table."""
@@ -269,14 +290,19 @@ class Stage(contextlib.AbstractContextManager):
         _core.map_codes(codes, rows, tables, lookup, out, self._seen, self.stream.ptr)
 
     def genes(self):
-        """Sort the names that occur; return them with the rank of every id.
+        """Return the names of the genes in order, with the rank of every id.
 
-        The ids are numbered as the threads meet the names, which differs
-        from run to run, and a name whose rows a filter drops is no gene.
+        They are the sorted names that occur or, of a plan whose names are
+        listed, all names in the order in which the row groups list them. The
+        ids are numbered as the threads meet the names, which differs from run
+        to run, and a name of text whose rows a filter drops is no gene.
         """
         names = self._names.names()
-        order = np.flatnonzero(self._seen[: len(names)].get()).tolist()
-        order.sort(key=names.__getitem__)
+        if self._plan.listed:
+            order = self._listed
+        else:
+            order = np.flatnonzero(self._seen[: len(names)].get()).tolist()
+            order.sort(key=names.__getitem__)
         rank = np.full(len(names), -1, np.int32)
         rank[order] = np.arange(len(order), dtype=np.int32)
         return [names[i] for i in order], rank

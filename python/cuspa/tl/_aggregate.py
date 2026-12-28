@@ -297,8 +297,8 @@ def _fold(runs, stream, *, every=False):
 def _staged_host(plan, count, num_genes, num_cells, batches):
     """Count the row groups of ``plan`` into a matrix in host memory, in three reads.
 
-    The gene column is read first: the sorted names of the genes that occur
-    are the columns, which they take as ids. One read of the table marks the
+    The gene column is read first: the names of the genes, as of
+    :meth:`~cuspa.io._staging.Stage.genes`, are the columns, which they take as ids. One read of the table marks the
     cell and gene pairs that occur, which sizes the matrix, and one adds their
     counts, on a thread of its own while the device counts ``batches`` at a time.
     """
@@ -465,8 +465,9 @@ def _aggregate_staged(plan, polygons, num_genes, num_cells, stream):
     """Aggregate Parquet row groups that worker threads decode ahead of the GPU.
 
     On the device, gene ids are given while reading, so the table is decoded
-    once, and at the end the columns are put in the order of the sorted names
-    of the genes that occur. :func:`_staged_host` counts a matrix that outgrows it.
+    once, and at the end the columns are put in the order of
+    :meth:`~cuspa.io._staging.Stage.genes`. :func:`_staged_host` counts a matrix
+    that outgrows it.
     """
     import cupy as cp
 
@@ -665,8 +666,8 @@ def aggregate_to_cells(
     Batches are merged with exact integer arithmetic, so counts are never
     rounded.
 
-    Where the files allow, points in Parquet files with a text gene column,
-    also under one row filter or with x and y scaled, are decoded by row
+    Where the files allow, points in Parquet files with a gene column of text
+    or of categories, also under one row filter or with x and y scaled, are decoded by row
     group on worker threads, their gene ids from the dictionary codes of
     each row group. A matrix that outgrows the device is summed in host memory.
     """

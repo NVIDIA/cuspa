@@ -547,6 +547,7 @@ def test_the_loader_reads_categorical_files_once(tmp_path, monkeypatch, genes):
         reads.append(tuple(columns))
         return delayed(frame, columns)
 
+    monkeypatch.setattr(cs.io._points, "_row_groups", lambda *_: None)
     monkeypatch.setattr(cs.io._points, "_delayed", counted)
     tx = transcripts_from_spatialdata({"t": points}, "t")
     assert reads == [("x", "y", "feature_name")]
@@ -587,5 +588,75 @@ def test_partitions_of_files_are_computed_side_by_side(tmp_path, monkeypatch):
 
     monkeypatch.setattr(dask, "compute", counted)
     monkeypatch.setattr(cs.io._points, "_PARTITIONS_AT_ONCE", 5, raising=False)
+    monkeypatch.setattr(cs.io._points, "_row_groups", lambda *_: None)
     transcripts_from_spatialdata({"t": points}, "t")
     assert sizes == [5, 5, 2]
+
+
+LISTS = [["Z", "b", "unused", "a", "c", "d"], ["d", "Y", "c", "b", "a"]]
+FILTERS = {
+    "none": lambda p: p,
+    "some rows": lambda p: p[p.x >= float(p.x.dtype.type(0.5))],
+    "whole row groups": lambda p: p[p.depth >= 1100],
+    "no row": lambda p: p[p.depth < 0],
+    "equal": lambda p: p[p.feature_name == "b"],
+    "not equal": lambda p: p[p.feature_name != "b"],
+    "equal to no category": lambda p: p[p.feature_name == "nowhere"],
+    "not equal to any": lambda p: p[p.feature_name != "nowhere"],
+    "in a list": lambda p: p[p.feature_name.isin(["Y", "a", "nowhere"])],
+    "not in a list": lambda p: p[~p.feature_name.isin(["Y", "a"])],
+}
+WRITERS = {
+    "dictionary": {},
+    "small dictionary": {"dictionary_pagesize_limit": 8},
+    "no dictionary": {"use_dictionary": False},
+}
+
+
+@pytest.mark.parametrize("writer", WRITERS)
+@pytest.mark.parametrize("keep", FILTERS)
+def test_categories_are_read_by_row_group_as_by_partition(
+    tmp_path, monkeypatch, keep, writer
+):
+    """The names, their order and every result are those of the partitions."""
+    table = _table(2400).assign(depth=np.arange(2400))
+    table.loc[table.index[::7], "feature_name"] = None
+    for i in range(6):
+        part = table.iloc[400 * i : 400 * (i + 1)].copy()
+        part["feature_name"] = pd.Categorical(part["feature_name"], LISTS[i % 2])
+        path = tmp_path / f"part.{i}.parquet"
+        part.to_parquet(path, row_group_size=150, **WRITERS[writer])
+    points, polygons = FILTERS[keep](dd.read_parquet(tmp_path)), _polygons()
+
+    def results():
+        tx = transcripts_from_spatialdata({"t": points}, "t")
+        yield from (tx.xy.get(), tx.gene_ids.get(), tx.gene_names)
+        for fold in (_aggregate._fold, _full):  # and counts in host memory
+            with monkeypatch.context() as patch:
+                patch.setattr(_aggregate, "_fold", fold)
+                csr = cs.tl.aggregate_to_cells(points, polygons)
+            yield from (csr.indptr, csr.indices, csr.data, csr.gene_names)
+
+    plan = cs.io._points._row_groups(points, "feature_name")
+    if "in a list" not in keep:  # Older versions of Dask hide the list.
+        assert (plan is None) == (keep in ("no row", "equal to no category"))
+    monkeypatch.setattr(cs.io._staging, "_BATCH_ROWS", 200)
+    staged = list(results())
+    monkeypatch.setattr(cs.io._points, "_row_groups", lambda *_: None)
+    for got, want in zip(staged, results(), strict=True):
+        np.testing.assert_array_equal(got, want)
+    if writer == "dictionary":
+        assert staged[2] == [*LISTS[0], "Y"]
+
+
+def test_the_categories_of_an_empty_row_group_are_left_to_dask(tmp_path):
+    table = _table(400)
+    for i, rows in enumerate((400, 0)):
+        part = table.iloc[:rows].copy()
+        part["feature_name"] = pd.Categorical(part["feature_name"], LISTS[i])
+        part.to_parquet(tmp_path / f"part.{i}.parquet")
+    points = dd.read_parquet(tmp_path)
+    parts = [part.compute()["feature_name"] for part in points.partitions]
+    want = list(dict.fromkeys(name for g in parts for name in g.cat.categories))
+    assert transcripts_from_spatialdata({"t": points}, "t").gene_names == want
+    assert cs.tl.aggregate_to_cells(points, _polygons()).gene_names == want
