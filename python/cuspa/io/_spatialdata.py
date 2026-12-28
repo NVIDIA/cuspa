@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ._geoarrow import from_geopandas
-from ._points import _partitions, _string_gene
+from ._points import _computed, _parquet_source, _partitions, _string_gene
 
 if TYPE_CHECKING:
     from .._types import Polygons
@@ -76,21 +76,24 @@ def from_spatialdata(sdata: Any, shape_key: str, *, dtype: Any = None) -> Polygo
     return from_geopandas(gdf, dtype=dtype)
 
 
-def _gene_categories(series):
+def _gene_categories(frame, column):
     import pandas as pd
 
-    categorical = isinstance(series.dtype, pd.CategoricalDtype)
-    # Dask lists no category of an Arrow dictionary that lacks pandas metadata.
-    listed = categorical and len(series.dtype.categories)
-    if listed and getattr(series.cat, "known", True):
-        return series.dtype.categories
-    seen = {}
-    for part in _partitions(series):
-        values = part.cat.categories if categorical else part.dropna().unique()
-        seen.update(dict.fromkeys(values))
-        del part
+    listed, seen = {}, {}
+    categorical = True
+    # The categories that Dask states may be those of the first partition alone,
+    # or none. A frame, as Dask fails to read one column after categorize().
+    for part in _partitions(frame[[column]]):
+        genes = part[column]
+        if isinstance(genes.dtype, pd.CategoricalDtype):
+            listed.update(dict.fromkeys(genes.cat.categories))
+        else:
+            categorical = False
+        seen.update(dict.fromkeys(genes.dropna().unique()))
+        del part, genes
     # Categorical partitions retain declared order, including unused categories.
-    return pd.Index(seen) if categorical else pd.Categorical(list(seen)).categories
+    # Next to partitions of text, the names that occur count, as in one of text.
+    return pd.Index(listed) if categorical else pd.Categorical(list(seen)).categories
 
 
 def _transcript_source(pts, gene_column, dtype):
@@ -155,7 +158,7 @@ def _transcript_source(pts, gene_column, dtype):
         raise ValueError("points must have 'x' and 'y' columns")
     categories = None
     if gene_column is not None and gene_column in pts.columns:
-        categories = _gene_categories(pts[gene_column])
+        categories = _gene_categories(pts, gene_column)
         if gene_column not in columns:
             columns.append(gene_column)
 
@@ -246,6 +249,8 @@ def transcripts_from_spatialdata(
     Where the files allow, points read from Parquet into ``float32`` or
     ``float64`` are decoded by row group on worker threads, also under one row
     filter or with scaled coordinates, where a gene column that is read is text.
+    Other points read from Parquet are read by partition. The columns of any
+    other frame are computed once and held in host memory meanwhile.
     """
     cp = _require_cupy()
     if dtype is None:
@@ -263,6 +268,14 @@ def transcripts_from_spatialdata(
         staged = _staged_transcripts(pts, gene, cp, dtype)
         if staged is not None:
             return staged
+        # The names, the length and the rows are read one after another. Files
+        # give the same each time, and state their length. Any other frame is
+        # computed once: it may take long, or change, and Dask fails to count
+        # the rows under some filters.
+        files = _parquet_source(pts) is not None
+        if not files and {"x", "y"} <= set(pts.columns):
+            columns = dict.fromkeys(("x", "y") if gene is None else ("x", "y", gene))
+            pts = _computed(pts[list(columns)])
         batches, names = _transcript_source(pts, gene_column, dtype)
         xy = cp.empty((len(pts["x"]), 2), dtype=dtype)
         ids = None if names is None else cp.empty(len(xy), dtype=cp.int32)

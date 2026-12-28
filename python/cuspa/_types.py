@@ -317,6 +317,9 @@ class Polygons:
                 buf,
                 stream,
             )
+            # Another thread, on a stream of its own, may take the boxes as soon
+            # as they are stored: they must be finished by then.
+            _core.synchronize_stream(stream)
             self.aabbs = buf
         return self.aabbs
 
@@ -355,10 +358,6 @@ class Polygons:
             raise ValueError("nx * ny must fit in int32")
 
         aabbs = self.ensure_aabbs(stream=stream)
-        # Provider reductions may use a different stream than AABB construction.
-        if stream:
-            _core.synchronize_stream(stream)
-
         minx = float(aabbs[:, 0].min())
         miny = float(aabbs[:, 1].min())
         maxx = float(aabbs[:, 2].max())
@@ -406,8 +405,7 @@ class Polygons:
             grid_offsets,
             stream,
         )
-        if stream:
-            _core.synchronize_stream(stream)
+        _core.synchronize_stream(stream)
 
         self.index = SpatialIndex(
             origin_x=origin_x,

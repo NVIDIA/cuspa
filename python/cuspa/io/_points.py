@@ -8,10 +8,44 @@ from typing import Any, NamedTuple
 import numpy as np
 
 
+def _pandas(frame):
+    """Return a cuDF frame as pandas, and anything else as it is."""
+    convert = getattr(frame, "to_pandas", None)
+    # An Arrow table converts too, but its columns are read as they are.
+    return convert() if callable(convert) and hasattr(frame, "iloc") else frame
+
+
+def _delayed(frame):
+    """Return the partitions of a Dask frame, delayed, as ``compute()`` makes them.
+
+    Not ``get_partition(i)``: a partition computed as the only one of its frame
+    takes the random state and the number of the first.
+    """
+    expr, api = getattr(frame, "expr", None), _dask_api()
+    if expr is None or api is None:
+        return frame.to_delayed()
+    # With few columns to read, Dask joins small files before the steps on them,
+    # which changes the answer of a step where the files differ in their types.
+    # Only a read through Arrow's filesystem joins the files of a whole frame too.
+    joined = getattr(api[2], "ReadParquetPyarrowFS", None)
+    if joined is not None and any(True for _ in expr.find_operations(joined)):
+        return frame.to_delayed()
+    return frame.simplify().to_delayed(optimize_graph=False)
+
+
 def _partitions(frame):
+    """Yield the rows of a frame as pandas, one partition at a time."""
     if hasattr(frame, "get_partition"):
-        return (frame.get_partition(i).compute() for i in range(frame.npartitions))
-    return (frame,)
+        return (_pandas(part.compute()) for part in _delayed(frame))
+    return (_pandas(frame),)
+
+
+def _computed(frame):
+    """Return the rows of a Dask frame as pandas, each partition computed once."""
+    import dask
+
+    join, options = frame.__dask_postcompute__()
+    return _pandas(join(list(dask.compute(*_delayed(frame))), *options))
 
 
 def _string_gene(schema, name):
@@ -49,11 +83,11 @@ def host_points(points, *, rows, dtype, buffers=None):
     """Yield contiguous XY slices in polygon precision, in source order."""
     if hasattr(points, "get_partition"):
         batches = _partitions(points[["x", "y"]])
-    elif hasattr(points, "scanner"):
+    elif callable(getattr(points, "scanner", None)):
         batches = _read_batches(
             points, list(_point_columns(points.schema).values()), rows
         )
-    elif hasattr(points, "to_batches"):
+    elif callable(getattr(points, "to_batches", None)):
         batches = points.to_batches()
     elif isinstance(points, np.ndarray) or hasattr(points, "columns"):
         batches = (points,)
@@ -73,19 +107,25 @@ def _slices(batch, rows, dtype, buffers):
             raise ValueError("expected (N, 2) coordinates or a flat interleaved array")
         if batch.dtype.kind not in "fiu":
             raise TypeError("point coordinates must be numeric")
+        total = len(batch)
     else:
+        batch = _pandas(batch)
         try:
             columns = (
                 _point_columns(batch.schema).values()
-                if hasattr(batch, "schema")
+                if hasattr(batch, "schema") and not hasattr(batch, "iloc")
                 else ("x", "y")
             )
             x, y = (batch[k] for k in columns)
         except (KeyError, TypeError) as exc:
             raise ValueError("point tables must contain 'x' and 'y' columns") from exc
+        # The length of a dict of columns is the number of its columns.
+        total = len(x)
+        if len(y) != total:
+            raise ValueError("point columns 'x' and 'y' must have the same length")
         x, y = getattr(x, "iloc", x), getattr(y, "iloc", y)
-    for start in range(0, len(batch), rows):
-        n = min(rows, len(batch) - start)
+    for start in range(0, total, rows):
+        n = min(rows, total - start)
         xy = np.empty((n, 2), dtype=dtype) if buffers is None else next(buffers)[:n]
         if array:
             xy[:] = batch[start : start + n]
@@ -242,11 +282,13 @@ def _parquet_source(frame, *, dictionary=None) -> _ParquetSource | None:
         while (ops := _ops(expr, assign_cls, 3)) is not None:
             expr, name, series = ops
             sops = _ops(series, proj_cls, 2)
-            if sops is None or name in ("x", "y") or sops[1] != name:
+            # A comparison with an Index or an array has no single answer.
+            label = None if sops is None else sops[1]
+            if type(label) is not str or name in ("x", "y") or label != name:
                 return None
             sources.append(sops[0])
         sops = _ops(expr, setter_cls, 2)
-        if sops is None or sops[1] != ["x", "y"]:
+        if sops is None or list(sops[1]) != ["x", "y"]:
             return None
         pops = _ops(sops[0], proj_cls, 2)
         if pops is None or any(s is not pops[0] for s in sources):
@@ -528,7 +570,9 @@ def _row_masks(plan, keep, tested):
         )
         try:
             table = plan.read(i, columns)
-        except (pa.ArrowNotImplementedError, pa.ArrowTypeError) as exc:
+        except (pa.ArrowNotImplementedError, pa.ArrowTypeError, OSError) as exc:
+            # Arrow reports an encoding that it cannot read as a dictionary in a
+            # plain OSError. The next reader meets any other, and reports it.
             raise _Unsupported("Arrow cannot evaluate the row filter") from exc
         keep_col, *rest = table.columns
         boolean = pa.types.is_boolean(keep_col.type) and len(keep_col) == plan.rows[i]
@@ -555,7 +599,9 @@ def _row_groups(points, gene_column=None):
     :func:`_parquet_source` takes it, also under one row filter or with x and y
     scaled, as :func:`_arrow` translates them. Unsupported sources or
     expressions return ``None`` so the caller falls back to Dask or Arrow
-    batches. I/O, corrupt-file, and thread-creation errors propagate.
+    batches, as does an ``OSError`` while a row filter is evaluated: that reader
+    reads the same files. Other I/O, corrupt-file, and thread-creation errors
+    propagate.
     """
     dataset = callable(getattr(points, "scanner", None))
     if not dataset and not hasattr(points, "get_partition"):

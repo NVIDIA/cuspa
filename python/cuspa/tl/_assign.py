@@ -101,7 +101,12 @@ def _staged_plan(points, polygons):
 
 
 def _oom(error):
-    return isinstance(error, MemoryError) or str(error) == "CUDA error: out of memory"
+    # CuPy without a memory pool reports a full device in a CUDARuntimeError.
+    return (
+        isinstance(error, MemoryError)
+        or str(error) == "CUDA error: out of memory"
+        or str(error).startswith("cudaErrorMemoryAllocation")
+    )
 
 
 def _assignment_batches(
@@ -145,8 +150,8 @@ def _assignment_batches(
                     cp.empty(rows, cp.int32),
                 )
                 break
-            except MemoryError:
-                if rows == 1:
+            except (MemoryError, RuntimeError) as error:
+                if rows == 1 or not _oom(error):
                     raise
                 rows = max(1, rows // 2)
     if device_input:
@@ -357,14 +362,17 @@ def assign_points(
     if out is None:
         try:
             out = _empty_int32_like(points_xy, n)
-        except MemoryError:
-            if module != "cupy":
+        except (MemoryError, RuntimeError) as error:
+            if module != "cupy" or not _oom(error):
                 raise
         if out is None:
             labels = _assignment_batches(
                 points_xy, polygons, predicate=predicate, stream=stream
             )
             return _collect_host(labels, np.int32, size=n)
+    if n == 0 and int(out.shape[0]) == 0:
+        # An empty array names no managed memory, which the kernels take apart.
+        return out
 
     _core.assign_points(
         points_xy,
@@ -482,6 +490,10 @@ def _overlap_pages(points, polygons, predicate, stream, max_pairs, *, at=0, mask
 
     idx = polygons.ensure_index(stream=stream)
     edge_flag = _predicate_flag(predicate)
+    if n == 0:
+        if masks is None:
+            yield _empty_int32_like(ref, (0, 2))
+        return
 
     # int64 offsets let the total pair count exceed 2^31-1.
     offsets = _empty_like(ref, n + 1, "int64")
@@ -518,9 +530,10 @@ def _overlap_pages(points, polygons, predicate, stream, max_pairs, *, at=0, mask
                 # A staged read numbers the points of the whole table. Its
                 # pages are of one size, so each takes the block of the last.
                 pairs = _empty_like(ref, (min(limit, count), 2), "int64")[:n_pairs]
-        except MemoryError:
+        except (MemoryError, RuntimeError) as error:
             # A staged read leaves a device this full to the bounded batches.
-            if max_pairs is None or n_pairs < 2 or masks is not None:
+            smaller = max_pairs is not None and n_pairs >= 2 and masks is None
+            if not smaller or not _oom(error):
                 raise
             limit = n_pairs // 2
             continue

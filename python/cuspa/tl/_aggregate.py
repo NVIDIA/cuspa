@@ -175,6 +175,11 @@ def _aggregate_one_batch(
         cell_ids = assign_points(points_xy, polygons, out=cell_ids, stream=stream)
 
     indptr = _empty_int32_like(cell_ids, num_cells + 1)
+    if N == 0:
+        # An empty array names no managed memory, which the kernels take apart.
+        indptr[:] = 0
+        none = _empty_int32_like(cell_ids, 0)
+        return CSRMatrix(indptr, none, none, (num_cells, num_genes))
     indices_scratch = _empty_int32_like(cell_ids, N)
     data_scratch = _empty_int32_like(cell_ids, N)
 
@@ -498,7 +503,8 @@ def _aggregate_staged(plan, polygons, num_genes, num_cells, stream):
             if num_genes is not None and num_genes != len(genes):
                 raise ValueError("num_genes differs from the table's gene vocabulary")
             arrays = runs[0].indptr, runs[0].indices, runs[0].data
-            _core.sort_csr_rows(*arrays, cp.asarray(rank), len(genes), stream)
+            if runs[0].nnz:
+                _core.sort_csr_rows(*arrays, cp.asarray(rank), len(genes), stream)
             hosts = [np.empty(a.shape, a.dtype) for a in arrays]
             for device, host in zip(arrays, hosts, strict=True):
                 stage.download(device, host)
@@ -778,6 +784,11 @@ def _merge_csr(a: CSRMatrix | None, b: CSRMatrix, *, stream: int = 0) -> CSRMatr
         return b
     if a.shape != b.shape:
         raise ValueError(f"cannot merge CSR shapes {a.shape} and {b.shape}")
+    # An empty array names no managed memory, which the kernels take apart.
+    if not b.nnz:
+        return a
+    if not a.nnz:
+        return b
 
     # One bit per B entry plus one popcount per 32 entries; see the kernels.
     num_words = (b.nnz + 31) // 32

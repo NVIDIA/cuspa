@@ -249,9 +249,14 @@ class Stage(contextlib.AbstractContextManager):
         cp = self._cp
         if not parts or len(codes) == 0:
             return
-        if len(self._names) > len(self._seen):
+        if not any(len(ids) for _, ids in parts):
+            # Every gene is missing, and no name says what a code stands for.
+            out.fill(-1)
+            return
+        if len(self._names) >= len(self._seen):
             # The workers add names while the device maps: leave room for them.
-            grown = cp.zeros(2 * len(self._names), cp.uint8)
+            # Never empty: such an array names no managed memory to the kernel.
+            grown = cp.zeros(2 * len(self._names) + 1, cp.uint8)
             grown[: len(self._seen)] = self._seen
             self._seen = grown
         bounds = np.zeros((2, len(parts) + 1), np.int64)
