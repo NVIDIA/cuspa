@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .. import _core
-from .._memory import _gpu_free_bytes
+from .._memory import _gpu_free_bytes, release_cached_blocks
 from .._types import (
     Polygons,
     _array_device,
@@ -38,6 +38,8 @@ _PARTITION_ROWS = 1 << 23
 # Device points of a batch however little memory is free: a pool may hold more than
 # it says, and a batch that finds no room is halved.
 _DEVICE_ROWS = 1 << 20
+# Non-zeros from which a merge first returns the cached blocks of earlier ones.
+_LARGE_MERGE = 1 << 29
 
 
 class _HostMemoryError(MemoryError):
@@ -291,6 +293,9 @@ def _fold(runs, stream, *, every=False):
         if b.nnz > _INT32_MAX:
             # A merge takes int64 indices on its first side only.
             raise MemoryError("count matrix too large to merge on the device")
+        if a.nnz + b.nnz >= _LARGE_MERGE:
+            # Each merge outgrows the blocks the last one freed, so they pile up.
+            release_cached_blocks()
         runs[-2:] = [_merge_csr(a, b, stream=stream)]
 
 
