@@ -478,6 +478,34 @@ def test_float64_orientation_is_exact_where_products_round(predicate):
 
 
 @pytest.mark.parametrize("predicate", ["contains", "intersects"])
+@pytest.mark.parametrize(
+    ("a", "b"),
+    [
+        (2.0**512, 2.0**512 + 2.0**482),
+        (2.0**-550, 2.0**-550 + 2.0**-580),
+        (-(2.0**600), 2.0**600),
+        (-(2.0**-600), 2.0**-600),
+    ],
+)
+def test_float64_orientation_at_extreme_scales(predicate, a, b):
+    # The midpoint is exactly on the diagonal. Products of the coordinates
+    # overflow or underflow, even though the coordinates themselves are finite.
+    # When the midpoint is zero its immediate neighbours are subnormal.
+    mid = (a + b) / 2
+    triangle = cp.asarray([[a, a], [b, a], [b, b], [a, a]], cp.float64)
+    polys = cs.Polygons(
+        cp.asarray([0, 1], cp.int32), cp.asarray([0, 4], cp.int32), triangle
+    )
+    points = cp.asarray(
+        [[mid, y] for y in (np.nextafter(mid, a), mid, np.nextafter(mid, b))]
+    )
+    expected = [0, 0 if predicate == "intersects" else -1, -1]
+    assert cs.tl.assign_points(points, polys, predicate=predicate).tolist() == expected
+    pairs = cs.tl.overlap_pairs(points, polys, predicate=predicate)
+    assert pairs.tolist() == [[i, 0] for i, label in enumerate(expected) if label == 0]
+
+
+@pytest.mark.parametrize("predicate", ["contains", "intersects"])
 def test_float64_nan_coordinates_never_match(predicate):
     sq = cp.asarray([[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]], dtype=cp.float64)
     polys = cs.Polygons(

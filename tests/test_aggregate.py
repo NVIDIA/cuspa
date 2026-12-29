@@ -535,6 +535,39 @@ def test_aggregate_does_not_return_partial_input_on_source_error():
         cs.tl.aggregate_to_cells(broken(), polys, 1)
 
 
+@pytest.mark.parametrize("reader", ["row_groups", "partitions"])
+def test_host_result_oom_does_not_rescan_points(tmp_path, monkeypatch, reader):
+    import dask.dataframe as dd
+    import pyarrow as pa
+    import pyarrow.dataset as ds
+
+    from cuspa.io import _spatialdata
+
+    table = pa.table({"x": [0.0], "y": [0.0], "feature_name": ["A"]})
+    if reader == "row_groups":
+        ds.write_dataset(table, tmp_path, format="parquet")
+        points = ds.dataset(tmp_path, format="parquet")
+    else:
+        points = dd.from_pandas(table.to_pandas(), npartitions=1)
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    num_cells = 4096
+    empty = np.empty
+
+    def no_indptr(shape, *args, **kwargs):
+        if isinstance(shape, (tuple, list)) and tuple(shape) == (num_cells + 1,):
+            raise MemoryError("no room for host indptr")
+        return empty(shape, *args, **kwargs)
+
+    def rescan(*args, **kwargs):
+        pytest.fail("retried the read after a host output allocation failed")
+
+    monkeypatch.setattr(np, "empty", no_indptr)
+    monkeypatch.setattr(aggregate_mod, "_staged_host", rescan)
+    monkeypatch.setattr(_spatialdata, "_transcript_source", rescan)
+    with pytest.raises(MemoryError, match="no room for host indptr"):
+        cs.tl.aggregate_to_cells(points, polys, num_cells=num_cells)
+
+
 @pytest.mark.parametrize("fmt", ["parquet", "ipc"])
 def test_aggregate_arrow_dataset(tmp_path, fmt):
     pa = pytest.importorskip("pyarrow")

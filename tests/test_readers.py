@@ -786,6 +786,25 @@ def test_a_read_that_fails_changes_no_result(files, monkeypatch, kind, how, step
         assert not failed.left, f"{name}: {failed.left} workers outlive their read"
 
 
+@pytest.mark.parametrize("source", ["whole", "directory"])
+def test_filter_planning_out_of_memory_uses_bounded_reader(files, monkeypatch, source):
+    from cuspa.io._points import RowGroups
+
+    read = RowGroups.read
+    failures = []
+
+    def limited(self, i, columns=None):
+        if columns is not None and "keep" in columns and i == 1:
+            failures.append(i)
+            raise pa.ArrowMemoryError("no room for the filter mask")
+        return read(self, i, columns)
+
+    monkeypatch.setattr(RowGroups, "read", limited)
+    points = OPEN[source](files("text"))
+    check(good(points) if source == "whole" else DATA["policy"](points))
+    assert failures
+
+
 def test_collect_host_unknown_size_coerces_dtype_and_non_contiguous():
     from cuspa._memory import _collect_host
 

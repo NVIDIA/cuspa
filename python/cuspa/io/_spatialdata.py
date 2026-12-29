@@ -196,6 +196,18 @@ def _transcript_source(pts, gene_column, dtype):
             raise ValueError(
                 f"Arrow points must contain string gene column {gene_column!r}"
             )
+
+        def strings(values):
+            # Some Arrow versions cannot take from a string_view array or
+            # return an empty string for a null in unique(). Convert only the
+            # values of a dictionary, keeping its indices and nulls intact.
+            if hasattr(pa, "string_view") and values.type == pa.string_view():
+                try:
+                    return values.cast(pa.string())
+                except pa.ArrowNotImplementedError:  # PyArrow 16 and 17
+                    return pa.array(values.to_pylist(), pa.string())
+            return values
+
         source = _point_columns(pts.schema)
         projection = {
             "x": ds.field(source["x"]),
@@ -206,7 +218,7 @@ def _transcript_source(pts, gene_column, dtype):
         for batch in _read_batches(pts, [gene_column], 1 << 20):
             genes = batch[gene_column]
             if pa.types.is_dictionary(genes.type):
-                dictionary = genes.dictionary
+                dictionary = strings(genes.dictionary)
                 if len(dictionary) <= len(seen) and seen.issuperset(
                     dictionary.to_numpy(zero_copy_only=False)
                 ):
@@ -214,7 +226,7 @@ def _transcript_source(pts, gene_column, dtype):
                 # A dictionary can include unused entries. Confirm which IDs occur.
                 values = pc.take(dictionary, pc.unique(genes.indices))
             else:
-                values = pc.unique(genes)
+                values = pc.unique(strings(genes))
             seen.update(values.drop_null().to_numpy(zero_copy_only=False))
         names = sorted(seen)
         vocabulary = pa.array(names, type=pa.string())
@@ -223,12 +235,11 @@ def _transcript_source(pts, gene_column, dtype):
             for batch in _read_batches(pts, projection, 1 << 20):
                 genes = batch[gene_column]
                 if not pa.types.is_dictionary(genes.type):
-                    genes = genes.dictionary_encode()
-                lookup = pc.index_in(
-                    genes.dictionary.cast(pa.string()), value_set=vocabulary
-                )
+                    genes = strings(genes).dictionary_encode()
+                dictionary = strings(genes.dictionary).cast(pa.string())
+                lookup = pc.index_in(dictionary, value_set=vocabulary)
                 ids = pc.take(lookup, genes.indices)
-                unknown = pc.and_(pc.is_null(lookup), pc.is_valid(genes.dictionary))
+                unknown = pc.and_(pc.is_null(lookup), pc.is_valid(dictionary))
                 if pc.any(pc.take(unknown, genes.indices)).as_py():
                     raise ValueError("genes changed while reading the dataset")
                 if ids.null_count:
@@ -308,7 +319,9 @@ def _partition_transcripts(points, gene_column, cp, dtype):
     """Load points by partition, computing each once."""
     import numpy as np
 
-    columns = tuple(dict.fromkeys(("x", "y", gene_column or "x")))
+    columns = ("x", "y")
+    if gene_column is not None and gene_column not in columns:
+        columns += (gene_column,)
     encode = partial(_encoded, gene_column=gene_column, dtype=np.dtype(dtype))
     if _parquet_source(points) is not None:
         rows = len(points["x"])  # Files state their length.

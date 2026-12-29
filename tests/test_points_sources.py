@@ -61,6 +61,45 @@ def test_partitions_hold_the_rows_that_compute_gives(tmp_path, source, step):
     _assert_transcripts(transcripts_from_spatialdata({"t": frame}, "t"), expected)
 
 
+def test_empty_gene_column_name_is_preserved_in_dask_partitions():
+    frame = pd.DataFrame(
+        {"x": [1.0, 2.0, 3.0], "y": [4.0, 5.0, 6.0], "": ["B", None, "A"]}
+    )
+    points = dd.from_pandas(frame, npartitions=2)
+    tx = transcripts_from_spatialdata({"p": points}, "p", gene_column="")
+    assert tx.gene_names == ["A", "B"]
+    np.testing.assert_array_equal(tx.gene_ids.get(), [1, -1, 0])
+    np.testing.assert_array_equal(tx.xy.get(), frame[["x", "y"]])
+
+
+@pytest.mark.skipif(
+    not hasattr(pa, "string_view"), reason="requires Arrow string views"
+)
+@pytest.mark.parametrize("encoded", [False, True])
+def test_arrow_string_view_genes(encoded):
+    from cuspa.io._spatialdata import _transcript_source
+
+    # Include a name longer than a view's inline storage, null values, and
+    # a null dictionary index. An unused dictionary entry is not a gene.
+    long_name = "long transcript name"
+    if encoded:
+        names = pa.array(["B", None, "A", long_name, "unused"], pa.string_view())
+        genes = pa.DictionaryArray.from_arrays(pa.array([0, 1, 2, 0, None, 3]), names)
+    else:
+        genes = pa.array(["B", None, "A", "B", None, long_name], pa.string_view())
+    axis = np.full(len(genes), 5, np.float32)
+    points = ds.dataset(pa.table({"x": axis, "y": axis, "gene": genes}))
+    batches, names = _transcript_source(points, "gene", np.float32)
+    assert names == ["A", "B", long_name]
+    np.testing.assert_array_equal(
+        np.concatenate([ids for _, ids in batches()]), [1, -1, 0, 1, -1, 2]
+    )
+    counts = cs.tl.aggregate_to_cells(points, _polygons(), gene_column="gene")
+    assert counts.indptr.tolist() == [0, 3, 3]
+    assert counts.gene_names == names
+    np.testing.assert_array_equal(counts.data, [1, 2, 1])
+
+
 def _files_of_genes(directory):
     paths = []
     for i, genes in enumerate((["a", "b"], ["b", "c", "d"], ["e", "a"])):

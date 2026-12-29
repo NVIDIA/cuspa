@@ -308,6 +308,12 @@ def _host_memory():
         raise _HostMemoryError(str(exc)) from exc
 
 
+def _host_outputs(arrays):
+    """Every reader needs the same final CSR buffers, regardless of batch size."""
+    with _host_memory():
+        return [np.empty(a.shape, a.dtype) for a in arrays]
+
+
 def _staged_host(plan, count, num_genes, num_cells, batches):
     """Count the row groups of ``plan`` into a matrix in host memory, in three reads.
 
@@ -427,7 +433,7 @@ def _aggregate_staged(plan, polygons, num_genes, num_cells, stream):
                 _fold(runs, stream)
             genes, rank = stage.genes()
             arrays = _finish(runs, genes, rank, num_genes, stream)
-            hosts = [np.empty(a.shape, a.dtype) for a in arrays]
+            hosts = _host_outputs(arrays)
             for device, host in zip(arrays, hosts, strict=True):
                 stage.download(device, host)
             stage.wait()
@@ -500,9 +506,11 @@ def _aggregate_partitions(
             count()
         names, places = found.finish()
         arrays = _finish(runs, names, places, num_genes, stream)
-        arrays = [array.get() for array in arrays]
+        hosts = _host_outputs(arrays)
+        for array, host in zip(arrays, hosts, strict=True):
+            array.get(out=host)
     names = [str(name) for name in names]
-    return CSRMatrix(*arrays, (num_cells, len(names)), names)
+    return CSRMatrix(*hosts, (num_cells, len(names)), names)
 
 
 def _count_records(csr):
@@ -634,6 +642,8 @@ def aggregate_to_cells(
                     num_cells=num_cells,
                     stream=stream,
                 )
+            except _HostMemoryError as error:
+                raise MemoryError(str(error)) from error
             except (MemoryError, RuntimeError) as error:
                 if not _oom(error):
                     raise

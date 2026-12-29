@@ -76,27 +76,52 @@ __device__ inline void expansion_add(double* e, int& n, double value) {
   e[n++] = carry;
 }
 
-// Sign of (bx - ax) * (py - ay) - (by - ay) * (px - ax) from its six exact
-// products, each held as a rounded product plus its rounding error. Exact for
-// finite inputs whose products neither overflow nor underflow.
+// Sign of (bx - ax) * (py - ay) - (by - ay) * (px - ax) for finite inputs.
+// Keep powers of two separate so neither a product nor its error can overflow
+// or underflow, even when the coordinates have very different magnitudes.
 __device__ __noinline__ int orientation_exact(
     double ax, double ay, double bx, double by, double px, double py) {
   double const lhs[6] = {bx, bx, ax, by, by, ay};
   double const rhs[6] = {py, -ay, -py, -px, ax, px};
-  double e[12];
-  int n = 0;
+  struct Product {
+    double x, y;
+    int exponent;
+  };
+  Product terms[6];
+  int count = 0;
   for (int i = 0; i < 6; ++i) {
-    // A product that the compiler contracts into the additions below would
-    // not be the rounded product its error belongs to; __dmul_rn is never
-    // contracted.
-    double const product = __dmul_rn(lhs[i], rhs[i]);
-    expansion_add(e, n, fma(lhs[i], rhs[i], -product));
-    expansion_add(e, n, product);
+    if (lhs[i] == 0.0 || rhs[i] == 0.0)
+      continue;
+    int ex, ey;
+    double const x = frexp(lhs[i], &ex), y = frexp(rhs[i], &ey);
+    int j = count++;
+    while (j > 0 && terms[j - 1].exponent < ex + ey) {
+      terms[j] = terms[j - 1];
+      --j;
+    }
+    terms[j] = {x, y, ex + ey};
   }
-  // The largest non-zero component carries the sign of the sum.
-  for (int i = n - 1; i >= 0; --i) {
-    if (e[i] != 0.0)
-      return e[i] > 0.0 ? 1 : -1;
+
+  // Split at gaps of 110 bits. For minimum group exponent E, a nonzero
+  // sum is at least 2^(E-106) (two 53-bit significands), and all remaining
+  // products together are smaller than 6 * 2^(E-110). Only an exact zero
+  // needs the next group. Within a group the exponent span is at most 5*109.
+  for (int i = 0; i < count;) {
+    int const top = terms[i].exponent;
+    double e[12];
+    int n = 0;
+    do {
+      double const x       = ldexp(terms[i].x, terms[i].exponent - top);
+      double const y       = terms[i].y;
+      double const product = __dmul_rn(x, y);  // Keep the rounded product for fma.
+      expansion_add(e, n, fma(x, y, -product));
+      expansion_add(e, n, product);
+      ++i;
+    } while (i < count && terms[i - 1].exponent - terms[i].exponent < 110);
+    for (int j = n - 1; j >= 0; --j) {
+      if (e[j] != 0.0)
+        return e[j] > 0.0 ? 1 : -1;
+    }
   }
   return 0;
 }

@@ -194,7 +194,11 @@ def _string_gene(schema, name):
     field = schema.field(name).type
     if pa.types.is_dictionary(field):
         field = field.value_type
-    return pa.types.is_string(field) or pa.types.is_large_string(field)
+    return (
+        pa.types.is_string(field)
+        or pa.types.is_large_string(field)
+        or (hasattr(pa, "string_view") and field == pa.string_view())
+    )
 
 
 def _point_columns(schema):
@@ -733,10 +737,10 @@ def _row_groups(points, gene_column=None):
     ``Dataset.filter``, and for a Dask frame that reads Parquet as
     :func:`_parquet_source` takes it, also under one row filter or with x and y
     scaled, as :func:`_arrow` translates them. Unsupported sources or
-    expressions return ``None`` so the caller falls back to Dask or Arrow
-    batches, as does an ``OSError`` while a row filter is evaluated: that reader
-    reads the same files. Other I/O, corrupt-file, and thread-creation errors
-    propagate.
+    expressions and insufficient memory for the plan return ``None`` so the
+    caller can read Dask partitions or Arrow batches. An ``OSError`` evaluating
+    a filter also falls back to the reader of the same files. Other I/O,
+    corrupt-file, and thread-creation errors propagate.
     """
     dataset = callable(getattr(points, "scanner", None))
     if not dataset and not _is_dask(points):
@@ -744,7 +748,7 @@ def _row_groups(points, gene_column=None):
         return None
     try:
         return _planned(points, gene_column, dataset=dataset)
-    except _Unsupported:
+    except (_Unsupported, MemoryError):
         return None
 
 

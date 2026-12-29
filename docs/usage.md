@@ -27,8 +27,10 @@ input points or when GPU memory runs short.
 batches, a live points frame, or a PyArrow Dataset. For example,
 `cs.tl.aggregate_to_cells(dataset, polygons)` reads `x` and `y` (or
 `x_location` and `y_location`) and sets `csr.gene_names` from the observed
-values of `feature_name`. Use `gene_column=` for another string column. For
-in-memory coordinates and gene IDs, pass a single batch.
+values of `feature_name`. Use `gene_column=` for another string column. Arrow
+datasets can store gene names as strings, large strings or string views,
+including dictionary-encoded values. For in-memory coordinates and gene IDs,
+pass a single batch.
 
 ```python
 csr = cs.tl.aggregate_to_cells(
@@ -44,7 +46,8 @@ CSR. CuPy batches return a device CSR while GPU memory permits. When GPU memory
 runs short, cuSpa determines the size of the host CSR and fills its arrays on
 a second pass. For a one-shot source, cuSpa keeps partial counts in host RAM.
 If even the row offsets of a batch exceed GPU memory, it saves the cell labels
-and gene IDs for that batch on the host.
+and gene IDs for that batch on the host. If the final host arrays do not fit
+in RAM, aggregation raises `MemoryError` without rereading the input.
 
 Use `csr.to_cupy_csr()` or `csr.to_torch_sparse()` to create a framework-native
 sparse matrix.
@@ -97,6 +100,8 @@ but not `20.3`), and `==`, `!=`, `isin` or, for text, `str.startswith` with
 strings. The tested number and boolean columns hold no missing values.
 If the files use different pandas string types for a comparison or prefix
 test, cuSpa lets Dask apply the filter so each file keeps its null semantics.
+If the filter masks exceed available memory, cuSpa reads Dask partitions
+or Arrow batches instead.
 Coordinates are scaled by Python numbers in one `assign`. `Dataset.filter` takes
 any expression that Arrow evaluates; a text function of the gene column needs a
 cast, as in `pc.starts_with(ds.field("feature_name").cast("string"), "NegControl")`.
