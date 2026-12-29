@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -22,7 +23,14 @@ from .._types import (
     _require_stream,
 )
 from ..io import _points, _staging
-from ._assign import _as_2d_xy, _caller_work, _empty_int32_like, _oom, assign_points
+from ._assign import (
+    _as_2d_xy,
+    _caller_work,
+    _empty_int32_like,
+    _grid_args,
+    _oom,
+    assign_points,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -128,58 +136,39 @@ def _aggregate_one_batch(
     *,
     num_cells: int,
     stream: int = 0,
-    key_num_genes: int | None = None,
-    check_genes: bool = True,
+    bound: int | None = None,
 ) -> CSRMatrix:
-    """Aggregate one device-resident batch into a CSR matrix."""
-    soa = isinstance(points, tuple)
-    if soa:
-        px, py = points
-        N = int(px.shape[0])
-        ref = px
+    """Aggregate one device-resident batch into a CSR matrix.
+
+    ``bound`` says that every gene id is below it: the ids are then not checked.
+    """
+    y = None
+    if isinstance(points, tuple):
+        points, y = points  # Of a staged read, whose plan fits the polygons.
     else:
-        points_xy = _as_2d_xy(points)
-        if isinstance(points_xy, np.ndarray):
+        points = _as_2d_xy(points)
+        if isinstance(points, np.ndarray):
             import cupy as cp
 
-            points_xy = cp.asarray(points_xy, dtype=polygons.points_xy.dtype, order="C")
+            points = cp.asarray(points, dtype=polygons.points_xy.dtype, order="C")
             gene_ids = cp.asarray(gene_ids, order="C")
-        N = int(points_xy.shape[0])
-        ref = points_xy
+    N = int(points.shape[0])
 
     if N > 2**31 - 1:
         raise OverflowError("aggregate_to_cells supports at most 2^31-1 points")
-    if N and check_genes:
+    if N and bound is None:
         max_gene = int(gene_ids.max().item())
         if max_gene >= num_genes:
             raise ValueError(
                 f"gene_ids contains {max_gene}, but num_genes is {num_genes}"
             )
 
-    cell_ids = _empty_int32_like(ref, N)
-    if soa:
-        idx = polygons.ensure_index(stream=stream)
-        _core.assign_points_xy(
-            px,
-            py,
-            idx.origin_x,
-            idx.origin_y,
-            idx.cell_size_x,
-            idx.cell_size_y,
-            idx.nx,
-            idx.ny,
-            idx.grid_offsets,
-            idx.poly_ids,
-            idx.aabbs,
-            polygons.part_offsets,
-            polygons.ring_offsets,
-            _as_2d_xy(polygons.points_xy),
-            cell_ids,
-            0,
-            stream,
-        )
+    cell_ids = _empty_int32_like(points, N)
+    if y is None:
+        assign_points(points, polygons, out=cell_ids, stream=stream)
     else:
-        cell_ids = assign_points(points_xy, polygons, out=cell_ids, stream=stream)
+        grid = _grid_args(polygons, stream)
+        _core.assign_points(points, *grid, cell_ids, 0, stream, y)
 
     indptr = _empty_int32_like(cell_ids, num_cells + 1)
     if N == 0:
@@ -190,7 +179,6 @@ def _aggregate_one_batch(
     indices_scratch = _empty_int32_like(cell_ids, N)
     data_scratch = _empty_int32_like(cell_ids, N)
 
-    bound = num_genes if key_num_genes is None else key_num_genes
     K = int(
         _core.aggregate_to_cells(
             cell_ids,
@@ -200,7 +188,7 @@ def _aggregate_one_batch(
             indices_scratch,
             data_scratch,
             stream,
-            bound,
+            num_genes if bound is None else bound,
         )
     )
 
@@ -299,19 +287,41 @@ def _fold(runs, stream, *, every=False):
         runs[-2:] = [_merge_csr(a, b, stream=stream)]
 
 
+def _finish(runs, names, rank, num_genes, stream):
+    """Merge the last runs, and put the columns in the order of ``rank``."""
+    import cupy as cp
+
+    _fold(runs, stream, every=True)
+    if num_genes is not None and num_genes != len(names):
+        raise ValueError("num_genes differs from the table's gene vocabulary")
+    arrays = runs[0].indptr, runs[0].indices, runs[0].data
+    if runs[0].nnz:
+        _core.sort_csr_rows(*arrays, cp.asarray(rank), len(names), stream)
+    return arrays
+
+
+@contextlib.contextmanager
+def _host_memory():
+    """Say that it is the host that has no room: no other step needs less."""
+    try:
+        yield
+    except MemoryError as exc:
+        raise _HostMemoryError(str(exc)) from exc
+
+
 def _staged_host(plan, count, num_genes, num_cells, batches):
     """Count the row groups of ``plan`` into a matrix in host memory, in three reads.
 
     The gene column is read first: the names of the genes, as of
-    :meth:`~cuspa.io._staging.Stage.genes`, are the columns, which they take as ids. One read of the table marks the
-    cell and gene pairs that occur, which sizes the matrix, and one adds their
-    counts, on a thread of its own while the device counts ``batches`` at a time.
+    :meth:`~cuspa.io._staging.Stage.genes`, are the columns, which they take as
+    ids. One read of the table marks the cell and gene pairs that occur, which
+    sizes the matrix, and one adds their counts, on a thread of its own while
+    the device counts ``batches`` at a time.
     """
     import cupy as cp
-    import pyarrow as pa
 
     only = plan._replace(columns={"gene": plan.columns["gene"]})
-    with _staging.Stage(only, cp, names=_core.NameTable()) as stage:
+    with _staging.Stage(only, cp, names=_staging.NameTable()) as stage:
         for (codes,), parts in stage.columns():
             stage.gene_ids(codes, parts, codes)
         genes = stage.genes()[0]
@@ -319,136 +329,55 @@ def _staged_host(plan, count, num_genes, num_cells, batches):
         raise ValueError("num_genes differs from the table's gene vocabulary")
     shape = num_cells, len(genes)
     matrix = _core.HostCSRPlan(*shape)
-    names = _core.NameTable()
-    listed = pa.chunked_array([pa.array(genes, pa.string()).dictionary_encode()])
-    _staging._encode(names, listed, np.empty(len(genes), np.int32))
+    names = _staging.NameTable(genes)
 
     def size():
         """Size the matrix from its marks; a worker lists its entries meanwhile."""
-        try:
+        with _host_memory():
             nnz = matrix.nnz()
             dtype = np.int64 if nnz > _INT32_MAX else np.int32
             arrays = np.empty(num_cells + 1, dtype), np.empty(nnz, dtype)
             data = np.zeros(nnz, np.int32)
-        except MemoryError as exc:
-            raise _HostMemoryError(str(exc)) from exc
         stage.submit(matrix.layout, *arrays)
         return CSRMatrix(*arrays, data, shape, genes)
 
-    def record(slots, event, sized, run_arrays):
+    def record(sized, copies):
         """Mark the entries of a CSR run, or add them to the sized matrix."""
-        indptr, indices, values = run_arrays
         try:
-            if event is not None:
-                event.synchronize()
-            try:
+            for _, _, done in copies:
+                done.synchronize()
+            indptr, indices, *values = (block for block, _, _ in copies)
+            with _host_memory():
                 if sized is None:
                     matrix.mark_csr(indptr, indices)
                 else:
-                    matrix.add_csr(indptr, indices, sized.result().data, values)
-            except MemoryError as exc:
-                raise _HostMemoryError(str(exc)) from exc
+                    matrix.add_csr(indptr, indices, sized.result().data, *values)
         finally:
-            for slot in slots:
+            for _, slot, _ in copies:
                 stage.free.put(slot)
 
-    key_genes = max(1, len(genes))
-    with _staging.Stage(plan, cp, names=names) as stage, ThreadPoolExecutor(1) as host:
+    # Any array of a run fits a slot: it has an entry per cell or per row.
+    room = {"least_bytes": 4 * (num_cells + 1)}
+    with (
+        _staging.Stage(plan, cp, names=names, **room) as stage,
+        ThreadPoolExecutor(1) as host,
+    ):
         for marked in range(2):
             # The thread sizes the matrix while the read of the counts starts.
             sized = host.submit(size) if marked else None
             tasks = []
             for (x, y, codes), parts in stage.columns(batches):
                 stage.gene_ids(codes, parts, codes)
-                run = count(
-                    x,
-                    y,
-                    codes,
-                    num_genes=len(genes),
-                    key_num_genes=key_genes,
-                    check_genes=False,
-                )
-                if run.nnz == 0:
-                    del run
+                run = count((x, y), codes, max(1, len(genes)))
+                if not run.nnz:
                     continue
-                d_indptr = cp.ascontiguousarray(run.indptr)
-                d_indices = cp.ascontiguousarray(run.indices)
-                d_data = cp.ascontiguousarray(run.data) if marked else None
-                arrays = (d_indptr, d_indices, d_data)
-                max_bytes = max(a.nbytes for a in arrays if a is not None)
-                if max_bytes <= stage.slot_bytes:
-                    # Keep at most two host tasks queued so spare slots stay free.
-                    while len(tasks) >= 2:
-                        tasks.pop(0).result()
-                    slots = []
-                    try:
-                        views = []
-                        transfers = []
-                        cur_slot = None
-                        off = 0
-                        for arr in arrays:
-                            if arr is None:
-                                views.append(None)
-                                continue
-                            if cur_slot is None or off + arr.nbytes > stage.slot_bytes:
-                                cur_slot = stage.acquire()
-                                slots.append(cur_slot)
-                                off = 0
-                            view = np.ndarray(
-                                arr.shape, arr.dtype, cur_slot, offset=off
-                            )
-                            off += arr.nbytes
-                            views.append(view)
-                            transfers.append((arr, view, cur_slot))
-                        h_indptr, h_indices, h_data = views
-                        has_async = False
-                        for arr, view, slot in transfers:
-                            if isinstance(slot, np.ndarray):
-                                arr.get(out=view, stream=stage.stream, blocking=True)
-                            else:
-                                arr.data.copy_to_host_async(
-                                    view.ctypes.data, arr.nbytes, stage.stream
-                                )
-                                has_async = True
-                        if has_async:
-                            event = cp.cuda.Event(disable_timing=True)
-                            event.record(stage.stream)
-                        else:
-                            event = None
-                    except BaseException:
-                        stage.stream.synchronize()
-                        for slot in slots:
-                            stage.free.put(slot)
-                        raise
-                    tasks.append(
-                        host.submit(
-                            record, slots, event, sized, (h_indptr, h_indices, h_data)
-                        )
-                    )
-                else:
-                    # Keep at most one large pageable transfer in flight.
-                    if tasks:
-                        tasks.pop(0).result()
-                    try:
-                        h_indptr = np.empty(d_indptr.shape, d_indptr.dtype)
-                        h_indices = np.empty(d_indices.shape, d_indices.dtype)
-                        h_data = (
-                            np.empty(d_data.shape, d_data.dtype)
-                            if d_data is not None
-                            else None
-                        )
-                    except MemoryError as exc:
-                        raise _HostMemoryError(str(exc)) from exc
-                    d_indptr.get(out=h_indptr, stream=stage.stream, blocking=True)
-                    d_indices.get(out=h_indices, stream=stage.stream, blocking=True)
-                    if d_data is not None:
-                        d_data.get(out=h_data, stream=stage.stream, blocking=True)
-                    tasks.append(
-                        host.submit(
-                            record, (), None, sized, (h_indptr, h_indices, h_data)
-                        )
-                    )
-                del run, d_indptr, d_indices, d_data
+                # Two runs at most hold slots, as many as the batches leave.
+                while len(tasks) >= 2:
+                    tasks.pop(0).result()
+                arrays = (run.indptr, run.indices, run.data)[: 2 + marked]
+                copies = [stage.fetch(array) for array in arrays]
+                tasks.append(host.submit(record, sized, copies))
+                del run, arrays
             # Any other name has a later id, and no row had it at first.
             if len(names) > len(genes) and bool(
                 stage._seen[len(genes) : len(names)].any()
@@ -457,10 +386,8 @@ def _staged_host(plan, count, num_genes, num_cells, batches):
             for task in tasks:
                 task.result()
         counts = sized.result()
-        try:
+        with _host_memory():
             stage.wait()
-        except MemoryError as exc:
-            raise _HostMemoryError(str(exc)) from exc
     if counts.nnz and counts.data.min() == 0:
         raise ValueError("observed cell/gene pairs changed between aggregation passes")
     return counts
@@ -479,44 +406,28 @@ def _aggregate_staged(plan, polygons, num_genes, num_cells, stream):
     coords = polygons.points_xy
     queue = cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null
 
-    def count(
-        x, y, codes, *, num_genes=_INT32_MAX, key_num_genes=None, check_genes=True
-    ):
-        """Count a batch on the device: a CSR run over the ids of its genes."""
+    def count(points, codes, bound):
+        """Count a batch on the device: a CSR run over ids of genes below ``bound``."""
         return _aggregate_one_batch(
-            (x, y),
+            points,
             codes,
             polygons,
-            num_genes,
+            _INT32_MAX,
             num_cells=num_cells,
             stream=stream,
-            key_num_genes=key_num_genes,
-            check_genes=check_genes,
+            bound=bound,
         )
 
     def on_device():
         """Merge the runs of the batches on the device; return the matrix."""
         runs = []
-        with _staging.Stage(plan, cp, names=_core.NameTable()) as stage:
+        with _staging.Stage(plan, cp, names=_staging.NameTable()) as stage:
             for (x, y, codes), parts in stage.columns(_STAGED_BATCHES):
                 stage.gene_ids(codes, parts, codes)
-                runs.append(
-                    count(
-                        x,
-                        y,
-                        codes,
-                        key_num_genes=max(1, len(stage._names)),
-                        check_genes=False,
-                    )
-                )
+                runs.append(count((x, y), codes, max(1, len(stage._names))))
                 _fold(runs, stream)
-            _fold(runs, stream, every=True)
             genes, rank = stage.genes()
-            if num_genes is not None and num_genes != len(genes):
-                raise ValueError("num_genes differs from the table's gene vocabulary")
-            arrays = runs[0].indptr, runs[0].indices, runs[0].data
-            if runs[0].nnz:
-                _core.sort_csr_rows(*arrays, cp.asarray(rank), len(genes), stream)
+            arrays = _finish(runs, genes, rank, num_genes, stream)
             hosts = [np.empty(a.shape, a.dtype) for a in arrays]
             for device, host in zip(arrays, hosts, strict=True):
                 stage.download(device, host)
@@ -570,8 +481,7 @@ def _aggregate_partitions(
                 _INT32_MAX,
                 num_cells=num_cells,
                 stream=stream,
-                key_num_genes=max(1, len(found)),
-                check_genes=False,
+                bound=max(1, len(found)),
             )
         )
         _fold(runs, stream)
@@ -589,13 +499,8 @@ def _aggregate_partitions(
                     count()
         if held or not runs:
             count()
-        _fold(runs, stream, every=True)
         names, places = found.finish()
-        if num_genes is not None and num_genes != len(names):
-            raise ValueError("num_genes differs from the table's gene vocabulary")
-        arrays = runs[0].indptr, runs[0].indices, runs[0].data
-        if runs[0].nnz:
-            _core.sort_csr_rows(*arrays, cp.asarray(places), len(names), stream)
+        arrays = _finish(runs, names, places, num_genes, stream)
         arrays = [array.get() for array in arrays]
     names = [str(name) for name in names]
     return CSRMatrix(*arrays, (num_cells, len(names)), names)

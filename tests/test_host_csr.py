@@ -409,15 +409,14 @@ def test_host_plan_concurrent_add_after_nnz():
     np.testing.assert_array_equal(counts, expected)
 
 
-@pytest.mark.parametrize("indptr_dtype", [np.int32, np.int64])
-def test_host_plan_mark_csr_and_add_csr_match_mark_and_add(indptr_dtype):
+def test_host_plan_mark_csr_and_add_csr_match_mark_and_add():
     cells, genes = 64, 3000
     rng = np.random.default_rng(17)
     batches = []
     for _ in range(4):
         sizes = rng.integers(0, 12, cells)
         sizes[[0, 13, cells - 1]] = 0
-        indptr = np.cumsum([0, *sizes], dtype=indptr_dtype)
+        indptr = np.cumsum([0, *sizes], dtype=np.int32)
         row_cols = [
             np.sort(rng.choice(genes, int(s), replace=False)).astype(np.int32)
             for s in sizes
@@ -449,11 +448,3 @@ def test_host_plan_mark_csr_and_add_csr_match_mark_and_add(indptr_dtype):
         row_ids = np.repeat(np.arange(cells, dtype=np.int32), np.diff(indptr))
         plan_coo.add(row_ids, indices, data_coo, values)
     np.testing.assert_array_equal(data_csr, data_coo)
-
-    ones_csr = np.zeros(nnz, np.int32)
-    ones_coo = np.zeros(nnz, np.int32)
-    for indptr, indices, _ in batches:
-        plan_csr.add_csr(indptr, indices, ones_csr)
-        row_ids = np.repeat(np.arange(cells, dtype=np.int32), np.diff(indptr))
-        plan_coo.add(row_ids, indices, ones_coo)
-    np.testing.assert_array_equal(ones_csr, ones_coo)

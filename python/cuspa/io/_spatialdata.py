@@ -10,12 +10,10 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ._geoarrow import from_geopandas
 from ._points import (
-    _computed,
     _is_dask,
     _parquet_source,
     _partitions,
     _settled,
-    _steps,
     _string_gene,
 )
 
@@ -186,7 +184,7 @@ def _part_genes(part, column):
 def _transcript_source(pts, gene_column, dtype):
     import numpy as np
 
-    dtype = np.dtype(np.float32 if dtype is None else dtype)
+    dtype = np.dtype(dtype)
     if callable(getattr(pts, "scanner", None)):
         import pyarrow as pa
         import pyarrow.compute as pc
@@ -241,34 +239,26 @@ def _transcript_source(pts, gene_column, dtype):
 
         return batches, names
 
-    columns = ["x", "y"]
     if "x" not in pts.columns or "y" not in pts.columns:
         raise ValueError("points must have 'x' and 'y' columns")
-    categories = None
-    if gene_column is not None and gene_column in pts.columns:
-        categories = _gene_categories(pts, gene_column)
-        if gene_column not in columns:
-            columns.append(gene_column)
-    encode = partial(
-        _encoded, gene_column=None if categories is None else gene_column, dtype=dtype
-    )
+    categories = _gene_categories(pts, gene_column)
+    columns = tuple(dict.fromkeys(("x", "y", gene_column)))
+    encode = partial(_encoded, gene_column=gene_column, dtype=dtype)
 
     def batches():
         for xy, codes, genes in _partitions(pts, columns, encode):
-            ids = None
-            if categories is not None:
-                table = categories.get_indexer(genes[0]).astype(np.int32)
-                ids = _renumbered(codes, table)
-                if ((ids < 0) & (codes >= 0)).any():
-                    raise ValueError(
-                        "genes changed between two reads of the points frame, "
-                        "as in a random step without a seed: call persist() first"
-                    )
+            table = categories.get_indexer(genes[0]).astype(np.int32)
+            ids = _renumbered(codes, table)
+            if ((ids < 0) & (codes >= 0)).any():
+                raise ValueError(
+                    "genes changed between two reads of the points frame, "
+                    "as in a random step without a seed: call persist() first"
+                )
             for start in range(0, max(1, len(xy)), 1 << 20):
                 rows = slice(start, start + (1 << 20))
-                yield xy[rows], None if ids is None else ids[rows]
+                yield xy[rows], ids[rows]
 
-    return batches, None if categories is None else [str(x) for x in categories]
+    return batches, [str(x) for x in categories]
 
 
 def _staged_transcripts(points, gene_column, cp, dtype):
@@ -279,25 +269,28 @@ def _staged_transcripts(points, gene_column, cp, dtype):
     """
     import numpy as np
 
-    from .. import _core
     from ._points import _row_groups
-    from ._staging import Stage, Unreadable
+    from ._staging import NameTable, Stage, Unreadable
 
     floats = np.dtype(dtype) in (np.float32, np.float64)
     plan = _row_groups(points, gene_column) if floats else None
     if plan is None:
         return None
+    # One kernel: assigning the two columns takes two, and longer.
+    interleave = cp.ElementwiseKernel(
+        "S x, S y", "raw T xy", "xy[2 * i] = x; xy[2 * i + 1] = y;", "cuspa_interleave"
+    )
     start = 0
     names = None
     # Every read needs these arrays: a device without room for them says so here.
     xy = cp.empty((sum(plan.rows), 2), dtype)
     ids = cp.empty(len(xy), cp.int32) if plan.gene else None
     try:
-        with Stage(plan, cp, names=_core.NameTable() if plan.gene else None) as stage:
+        with Stage(plan, cp, names=NameTable() if plan.gene else None) as stage:
             for (x, y, *codes), parts in stage.columns():
                 stop = start + len(x)
                 # The device writes every row into its place in the result.
-                _core.pack_xy(x, y, xy[start:stop], stage.stream.ptr)
+                interleave(x, y, xy[start:stop])
                 if codes:
                     stage.gene_ids(codes[0], parts, ids[start:stop])
                 start = stop
@@ -411,27 +404,9 @@ def transcripts_from_spatialdata(
         staged = _staged_transcripts(pts, gene, cp, dtype)
         if staged is not None:
             return staged
-        if {"x", "y"} <= set(pts.columns):
-            if _steps(pts) != "whole":
-                return _partition_transcripts(pts, gene, cp, dtype)
-            columns = dict.fromkeys(("x", "y") if gene is None else ("x", "y", gene))
-            pts = _computed(pts, tuple(columns))
-        batches, names = _transcript_source(pts, gene_column, dtype)
-        xy = cp.empty((len(pts["x"]), 2), dtype=dtype)
-        ids = None if names is None else cp.empty(len(xy), dtype=cp.int32)
-        stop = 0
-        for coords, codes in batches():
-            start, stop = stop, stop + len(coords)
-            if stop > len(xy):
-                raise ValueError(
-                    "number of points changed while reading the points frame"
-                )
-            xy[start:stop].set(coords)
-            if ids is not None:
-                ids[start:stop].set(codes)
-        if stop != len(xy):
-            raise ValueError("number of points changed while reading the points frame")
-        return Transcripts(xy, ids, names)
+        if not {"x", "y"} <= set(pts.columns):
+            raise ValueError("points must have 'x' and 'y' columns")
+        return _partition_transcripts(pts, gene, cp, dtype)
     if callable(getattr(pts, "compute", None)):
         pts = pts.compute()
 

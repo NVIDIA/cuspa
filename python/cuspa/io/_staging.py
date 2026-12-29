@@ -5,8 +5,8 @@
 
 A batch is a run of row groups whose columns land in one slot of page-locked
 memory: ``x`` and ``y`` as stored, and the gene column as the codes of each
-row group's own dictionary. The GPU interleaves the coordinates and maps the
-codes, so no Python thread touches a row, and the slots carry results back.
+row group's own dictionary. The GPU maps the codes, so no Python thread touches
+a row, and the slots carry results back.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import mmap
 import queue
+import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
@@ -37,6 +38,40 @@ class Unreadable(Exception):
     """A read by row group that cannot go on: the points are read as before."""
 
 
+class NameTable:
+    """Number names in the order in which the reader threads first meet them."""
+
+    def __init__(self, names=()):
+        import pyarrow as pa
+
+        self._names = pa.array(names, pa.string())
+        self._lock = threading.Lock()
+
+    def __len__(self):
+        return len(self._names)
+
+    def names(self):
+        """Return the names in the order of their ids."""
+        return self._names.to_pylist()
+
+    def intern(self, entries):
+        """Return the ids of an Arrow string array, and -1 for a missing name."""
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        # Ids never change, so a table that knows every name needs no lock.
+        ids = pc.index_in(entries, value_set=self._names)
+        if ids.null_count > entries.null_count:
+            with self._lock:
+                ids = pc.index_in(entries, value_set=self._names)
+                new = entries.filter(pc.and_(pc.is_null(ids), pc.is_valid(entries)))
+                new = new.unique()
+                new.validate(full=True)  # Raises for a name that is not UTF-8.
+                self._names = pa.concat_arrays([self._names, new])
+                ids = pc.index_in(entries, value_set=self._names)
+        return pc.fill_null(ids, -1).to_numpy(zero_copy_only=False)
+
+
 def _encode(names, column, out):
     """Copy the dictionary codes of a gene column to ``out``.
 
@@ -55,19 +90,8 @@ def _encode(names, column, out):
             codes = pc.fill_null(codes.cast(pa.int32()), -1)
         stop = start + len(chunk)
         out[start:stop] = codes.to_numpy(zero_copy_only=False)
-        # The table takes 32-bit offsets, and some writers store large strings.
-        entries = chunk.dictionary.cast(pa.string())
-        ids = np.empty(len(entries), np.int32)
-        if len(entries):
-            _, offsets, data = entries.buffers()
-            offsets = np.frombuffer(offsets, np.int32, len(ids) + 1, 4 * entries.offset)
-            data = np.frombuffer(b"" if data is None else data, np.uint8)
-            valid = None
-            if entries.null_count:
-                valid = (
-                    pc.is_valid(entries).to_numpy(zero_copy_only=False).view(np.uint8)
-                )
-            names.intern(offsets, data, ids, valid)
+        # Some writers store large strings.
+        ids = names.intern(chunk.dictionary.cast(pa.string()))
         segments.append((stop - start, ids))
         start = stop
     return segments
@@ -82,8 +106,11 @@ class Stage(contextlib.AbstractContextManager):
     of a plan whose gene column is read.
     """
 
-    def __init__(self, plan, cp, *, names=None, result_bytes=0):
-        """Size the batches, the slots and the read-ahead: nothing is read yet."""
+    def __init__(self, plan, cp, *, names=None, result_bytes=0, least_bytes=0):
+        """Size the batches, the slots and the read-ahead: nothing is read yet.
+
+        A slot holds ``result_bytes`` per row of a batch, and ``least_bytes``.
+        """
         import pyarrow as pa
 
         self._plan = plan
@@ -99,11 +126,11 @@ class Stage(contextlib.AbstractContextManager):
         total = sum(plan.rows)
         # A batch holds whole row groups, and a small table is one batch.
         self.batch_rows = max([min(_BATCH_ROWS, total), *plan.rows, 1])
-        # A slot holds the active columns of a batch, or ``result_bytes`` per row.
         width = (2 * plan.dtype.itemsize if self._has_xy else 0) + (
             0 if names is None else 4
         )
-        self.slot_bytes = max(self.batch_rows * max(result_bytes, width), _SLOT_BYTES)
+        width = self.batch_rows * max(result_bytes, width)
+        self.slot_bytes = max(width, least_bytes, _SLOT_BYTES)
         workers = max(1, pa.cpu_count())
         # Decode enough batches ahead of the GPU to keep every worker busy.
         per_batch = max(1, self.batch_rows * len(plan.rows) // max(1, total))
@@ -111,7 +138,6 @@ class Stage(contextlib.AbstractContextManager):
         self._unmade = self._ahead + _SPARE_SLOTS
         self.free = queue.SimpleQueue()
         self._events = {}
-        self._pending = set()
         self._tasks = []
         self._pool = ThreadPoolExecutor(workers)
 
@@ -131,10 +157,8 @@ class Stage(contextlib.AbstractContextManager):
         """Take a free slot: a new one at first, then one that is handed back."""
         if not self._unmade or not self.free.empty():
             slot = self.free.get()
-            slot_id = id(slot)
-            if slot_id in self._pending:
-                self._pending.remove(slot_id)
-                self._events[slot_id].synchronize()
+            # A copy from or to the slot may still run.
+            self._events[id(slot)].synchronize()
             return slot
         self._unmade -= 1
         try:
@@ -145,22 +169,23 @@ class Stage(contextlib.AbstractContextManager):
         self._events[id(slot)] = self._cp.cuda.Event(disable_timing=True)
         return slot
 
-    def release(self, slot, event=None):
-        """Return ``slot`` to the pool, recording any pending GPU event on it."""
-        if event is not None:
-            self._events[id(slot)] = event
-            self._pending.add(id(slot))
-        self.free.put(slot)
+    def fetch(self, device):
+        """Start to copy a device array to a slot.
 
-    def copy_to_host_async(self, device, out, slot):
-        """Enqueue a D2H copy into ``out`` backed by ``slot``; return its event."""
-        pageable = isinstance(slot, np.ndarray)
-        device.get(out=out, stream=self.stream, blocking=pageable)
-        if pageable:
-            return None
-        event = self._events[id(slot)]
-        event.record(self.stream)
-        return event
+        Returns the host array in the slot, the slot and the event to wait for.
+        """
+        slot = self.acquire()
+        try:
+            block = np.ndarray(device.shape, device.dtype, slot)
+            pageable = isinstance(slot, np.ndarray)
+            device.get(out=block, stream=self.stream, blocking=pageable)
+            event = self._events[id(slot)]
+            if not pageable:
+                event.record(self.stream)
+        except BaseException:
+            self.free.put(slot)
+            raise
+        return block, slot, event
 
     def _slot_columns(self, slot):
         """The active x, y and/or gene code columns that a slot holds."""
@@ -243,11 +268,9 @@ class Stage(contextlib.AbstractContextManager):
             # Track H2D completion per slot so workers only wait when recycling it.
             if isinstance(slot, np.ndarray):
                 self.stream.synchronize()
-                self.free.put(slot)
             else:
-                event = self._events[id(slot)]
-                event.record(self.stream)
-                self.release(slot, event)
+                self._events[id(slot)].record(self.stream)
+            self.free.put(slot)
             filled += rows
             parts += segments
         if filled:
@@ -322,11 +345,10 @@ class Stage(contextlib.AbstractContextManager):
         for task in tasks:
             task.result()
 
-    def _copy(self, out, block, slot, at=None, done=None):
+    def _copy(self, out, block, slot, done, at=None):
         """Copy a block of a slot to a result, or to a mapping ``at`` a byte."""
         try:
-            if done is not None:
-                done.synchronize()
+            done.synchronize()
             if at is not None:
                 # A view of a mapping ends with the task: no resize sees it.
                 out = np.frombuffer(out, block.dtype, block.size, at)
@@ -339,15 +361,8 @@ class Stage(contextlib.AbstractContextManager):
         """Copy a 1-D device array to ``out`` through the slots; workers finish it."""
         step = self.slot_bytes // device.itemsize
         for start in range(0, len(device), step):
-            slot = self.acquire()
-            try:
-                block = np.ndarray(min(step, len(device) - start), device.dtype, slot)
-                stop = start + len(block)
-                done = self.copy_to_host_async(device[start:stop], block, slot)
-            except BaseException:
-                self.free.put(slot)
-                raise
-            self.submit(self._copy, out[start:stop], block, slot, None, done)
+            part = slice(start, start + step)
+            self.submit(self._copy, out[part], *self.fetch(device[part]))
 
 
 class HostPairs:
@@ -366,12 +381,6 @@ class HostPairs:
         # Where the system maps less, the result grows as it fills.
         with contextlib.suppress(MemoryError):
             self._resize(max(16 * pairs, _PAIRS_BYTES))
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
 
     def close(self):
         """Close the mapping unless it was exported to a returned NumPy array."""
@@ -395,20 +404,17 @@ class HostPairs:
     def append(self, page):
         """Download ``page``, a device ``int64[k, 2]``, and queue it for the result."""
         stage = self._stage
-        slot = stage.acquire()
-        done = None
+        block, slot, done = stage.fetch(page)
         try:
-            block = np.ndarray(page.shape, np.int64, slot)
-            done = stage.copy_to_host_async(page, block, slot)
             start = self._pairs
             new_pairs = start + len(block)
             if 16 * new_pairs > len(self._map):
                 self._resize(max(16 * new_pairs, 2 * len(self._map)))
             self._pairs = new_pairs
         except BaseException:
-            stage.release(slot, done)
+            stage.free.put(slot)
             raise
-        stage.submit(stage._copy, self._map, block, slot, 16 * start, done)
+        stage.submit(stage._copy, self._map, block, slot, done, 16 * start)
 
     def finish(self):
         """Return the pairs, in a mapping cut to their number."""

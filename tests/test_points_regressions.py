@@ -17,50 +17,12 @@ import numpy as np
 import pandas as pd
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
+from _readers import _assert_counts, _labels, _polygons, _table, full
 
 import cuspa as cs
 from cuspa import _memory
 from cuspa.io._spatialdata import transcripts_from_spatialdata
 from cuspa.tl import _aggregate, _assign
-
-
-def _polygons(dtype=cp.float32):
-    """Return the squares [0, 10]^2 and [20, 30]^2."""
-    square = np.array([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]])
-    return cs.Polygons(
-        cp.asarray([0, 1, 2], cp.int32),
-        cp.asarray([0, 5, 10], cp.int32),
-        cp.asarray(np.concatenate([square, square + 20]), dtype),
-    )
-
-
-def _table(rows=2400, genes=("a", "b", "c", "d")):
-    rng = np.random.default_rng(3)
-    xy = rng.uniform(0, 30, (rows, 2)).astype(np.float32)
-    return pd.DataFrame(
-        {
-            "x": xy[:, 0],
-            "y": xy[:, 1],
-            "qv": rng.uniform(0, 40, rows).astype(np.float32),
-            "feature_name": np.asarray(genes, object)[
-                rng.integers(0, len(genes), rows)
-            ],
-            "cell": rng.integers(0, 40, rows),
-            **{f"extra{i}": rng.random(rows) for i in range(8)},
-        }
-    )
-
-
-def _labels(frame):
-    """Label the rows of a pandas frame without cuspa."""
-    x, y = frame["x"].to_numpy(), frame["y"].to_numpy()
-    low = (x > 0) & (x < 10) & (y > 0) & (y < 10)
-    high = (x > 20) & (x < 30) & (y > 20) & (y < 30)
-    return np.where(low, 0, np.where(high, 1, -1))
-
-
-def _full(*args, **kwargs):
-    raise MemoryError("no room on the device")
 
 
 def _write(directory, table, files=6, **options):
@@ -84,12 +46,7 @@ def _assert_all_calls_match(frame, expected):
     np.testing.assert_array_equal(tx.xy.get(), expected[["x", "y"]])
     named = [tx.gene_names[i] for i in tx.gene_ids.get()]
     assert named == list(expected["feature_name"])
-    csr = cs.tl.aggregate_to_cells(frame, polygons)
-    for cell in range(2):
-        counts = expected["feature_name"].astype(object)[labels == cell].value_counts()
-        row = slice(csr.indptr[cell], csr.indptr[cell + 1])
-        names = [csr.gene_names[i] for i in csr.indices[row]]
-        assert dict(zip(names, csr.data[row], strict=True)) == counts.to_dict()
+    _assert_counts(frame, expected)
 
 
 @pytest.mark.parametrize("size", ["16kB", "32kB", "1MB"])
@@ -133,37 +90,30 @@ def test_a_sorted_frame_keeps_the_genes_that_its_files_declare(tmp_path):
     assert set(expected) == {"a", "b", "c", "d", "Y", "Z"}
 
 
-@pytest.mark.parametrize(
-    "step",
-    [
-        lambda f: (lambda c: c[c.feature_name != "b"])(f.categorize("feature_name")),
-        lambda f: (lambda c: c.assign(x=c.x * 2))(f.categorize("feature_name")),
-        lambda f: f.nlargest(100, "qv"),
-        lambda f: f.map_overlap(lambda part: part, 1, 1),
-        lambda f: f.sort_values("qv").tail(50, compute=False),
-        lambda f: f.dropna(),
-        lambda f: f.query("qv > 20"),
-        lambda f: dd.concat([f, f]),
-        lambda f: f[f.feature_name.isin(["a", "b"])].partitions[1:3],
-        lambda f: f[f.feature_name.isin(["a", "b"])].repartition(npartitions=2),
-        lambda f: f.persist(),
-    ],
-    ids=[
-        "categorize filter",
-        "categorize scale",
-        "nlargest",
-        "map_overlap",
-        "tail",
-        "dropna",
-        "query",
-        "concat",
-        "partitions",
-        "isin repartition",
-        "persist",
-    ],
-)
+STEPS = {
+    "categorize filter": lambda f: (lambda c: c[c.feature_name != "b"])(
+        f.categorize("feature_name")
+    ),
+    "categorize scale": lambda f: (lambda c: c.assign(x=c.x * 2))(
+        f.categorize("feature_name")
+    ),
+    "nlargest": lambda f: f.nlargest(100, "qv"),
+    "map_overlap": lambda f: f.map_overlap(lambda part: part, 1, 1),
+    "tail": lambda f: f.sort_values("qv").tail(50, compute=False),
+    "dropna": lambda f: f.dropna(),
+    "query": lambda f: f.query("qv > 20"),
+    "concat": lambda f: dd.concat([f, f]),
+    "partitions": lambda f: f[f.feature_name.isin(["a", "b"])].partitions[1:3],
+    "isin repartition": lambda f: f[f.feature_name.isin(["a", "b"])].repartition(
+        npartitions=2
+    ),
+    "persist": lambda f: f.persist(),
+}
+
+
+@pytest.mark.parametrize("step", STEPS)
 def test_steps_of_a_frame(tmp_path, step):
-    frame = step(dd.read_parquet(_write(tmp_path, _table())))
+    frame = STEPS[step](dd.read_parquet(_write(tmp_path, _table())))
     _assert_all_calls_match(frame, frame.compute())
 
 
@@ -228,7 +178,7 @@ def test_genes_that_change_between_the_reads_are_reported(
         )
         assert cs.tl.aggregate_to_cells(inside, _polygons()).data.sum() == 200
         # A device without room for the counts leaves them to two reads.
-        monkeypatch.setattr(_aggregate, "_aggregate_partitions", _full)
+        monkeypatch.setattr(_aggregate, "_aggregate_partitions", full)
     else:
         # Row groups this small are read in one scan of the dataset.
         monkeypatch.setattr(cs.io._points, "_MANY_GROUPS", 1)
@@ -564,7 +514,7 @@ def test_the_loader_reads_categorical_files_once(tmp_path, monkeypatch, genes):
         with monkeypatch.context() as patch:
             patch.setattr(_aggregate, "_PARTITION_ROWS", 500)
             if not room:
-                patch.setattr(_aggregate, "_aggregate_partitions", _full)
+                patch.setattr(_aggregate, "_aggregate_partitions", full)
             csr = cs.tl.aggregate_to_cells(points, _polygons())
         assert len(reads) == 2 - room
         assert csr.gene_names == tx.gene_names
@@ -631,7 +581,7 @@ def test_categories_are_read_by_row_group_as_by_partition(
     def results():
         tx = transcripts_from_spatialdata({"t": points}, "t")
         yield from (tx.xy.get(), tx.gene_ids.get(), tx.gene_names)
-        for fold in (_aggregate._fold, _full):  # and counts in host memory
+        for fold in (_aggregate._fold, full):  # and counts in host memory
             with monkeypatch.context() as patch:
                 patch.setattr(_aggregate, "_fold", fold)
                 csr = cs.tl.aggregate_to_cells(points, polygons)

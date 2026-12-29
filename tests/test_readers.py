@@ -644,6 +644,8 @@ READERS = [
     *cases("text", "merged", "plain", reader=ROW_GROUPS),  # pieces of two files
     *cases("text", "element", "times-one not-starts not-listed", reader=ROW_GROUPS),
     *cases("text", "split whole listed", "nested times-left", reader=ROW_GROUPS),
+    *cases("text", "whole", "starts listed equal differs", reader=ROW_GROUPS),
+    *cases("text", "directory", "listed differs", reader=ROW_GROUPS),
     *cases("located", "parsed", MOVED, reader=ROW_GROUPS),
     *cases("double large pages gaps many", "paired directory", FEW, reader=ROW_GROUPS),
     *cases("null-x", "whole directory", FEW, reader=ROW_GROUPS),  # x missing in rows
@@ -795,13 +797,12 @@ def test_collect_host_unknown_size_coerces_dtype_and_non_contiguous():
 
 
 def test_encode_null_dictionary_entries_map_to_minus_one():
-    from cuspa import _core
     from cuspa.io import _staging
 
     dictionary = pa.array(["A", None, "B"], type=pa.string())
     indices = pa.array([0, 1, 2, None, 1], type=pa.int32())
     chunked = pa.chunked_array([pa.DictionaryArray.from_arrays(indices, dictionary)])
-    names = _core.NameTable()
+    names = _staging.NameTable()
     codes = np.empty(len(chunked), np.int32)
     parts = _staging._encode(names, chunked, codes)
     assert names.names() == ["A", "B"]

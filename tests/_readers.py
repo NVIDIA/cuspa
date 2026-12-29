@@ -15,10 +15,12 @@ import threading
 import types
 
 import numpy as np
+import pandas as pd
 import pytest
 
 cp = pytest.importorskip("cupy")
 
+import cuspa as cs
 from cuspa.io import _points, _spatialdata, _staging
 from cuspa.tl import _aggregate, _assign
 
@@ -187,3 +189,49 @@ def watch(fault=None, at=0.0, of=None):
         start = step(threading.Thread.start, kind="thread", error=RuntimeError)
         patch.setattr(threading.Thread, "start", start)
         yield told
+
+
+def _polygons(dtype=cp.float32):
+    """Return the squares [0, 10]^2 and [20, 30]^2."""
+    square = np.array([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]])
+    return cs.Polygons(
+        cp.asarray([0, 1, 2], cp.int32),
+        cp.asarray([0, 5, 10], cp.int32),
+        cp.asarray(np.concatenate([square, square + 20]), dtype),
+    )
+
+
+def _table(rows=2400, genes=("a", "b", "c", "d")):
+    rng = np.random.default_rng(3)
+    xy = rng.uniform(0, 30, (rows, 2)).astype(np.float32)
+    return pd.DataFrame(
+        {
+            "x": xy[:, 0],
+            "y": xy[:, 1],
+            "qv": rng.uniform(0, 40, rows).astype(np.float32),
+            "feature_name": np.asarray(genes, object)[
+                rng.integers(0, len(genes), rows)
+            ],
+            "cell": rng.integers(0, 40, rows),
+            **{f"extra{i}": rng.random(rows) for i in range(8)},
+        }
+    )
+
+
+def _labels(frame):
+    """Label the rows of a pandas frame without cuspa."""
+    x, y = frame["x"].to_numpy(), frame["y"].to_numpy()
+    low = (x > 0) & (x < 10) & (y > 0) & (y < 10)
+    high = (x > 20) & (x < 30) & (y > 20) & (y < 30)
+    return np.where(low, 0, np.where(high, 1, -1))
+
+
+def _assert_counts(frame, expected):
+    """Compare the counts of a lazy frame with the rows that it computes to."""
+    labels = _labels(expected)
+    csr = cs.tl.aggregate_to_cells(frame, _polygons())
+    for cell in range(2):
+        counts = expected["feature_name"].astype(object)[labels == cell].value_counts()
+        row = slice(csr.indptr[cell], csr.indptr[cell + 1])
+        names = [csr.gene_names[i] for i in csr.indices[row]]
+        assert dict(zip(names, csr.data[row], strict=True)) == counts.to_dict()

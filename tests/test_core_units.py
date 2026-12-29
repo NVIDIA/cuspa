@@ -12,75 +12,56 @@ import numpy as np
 import pytest
 
 cp = pytest.importorskip("cupy")
+pa = pytest.importorskip("pyarrow")
 
 import cuspa as cs
 from cuspa import _core
+from cuspa.io import _staging
+from cuspa.tl import _assign
 
 
-def intern(table, names, ready=lambda: None):
-    """Intern byte strings, once ``ready`` returns, and return their ids."""
-    offsets = np.cumsum([0, *map(len, names)]).astype(np.int32)
-    data, ids = np.frombuffer(b"".join(names), np.uint8), np.empty(len(names), np.int32)
-    ready()
-    table.intern(offsets, data, ids)
-    return ids.tolist()
+def grid_args(points, polys):
+    """The arguments of a query kernel up to its output."""
+    return points, *_assign._grid_args(polys, 0)
 
 
 def test_name_table_is_consistent_across_threads():
-    table = _core.NameTable()
-    names = [b"name-%d" % (i % 7000) for i in range(20_000)]
+    table = _staging.NameTable()
+    names = [f"name-{i % 7000}" for i in range(20_000)]
     parts = [names[start::8] + names[: start + 1] for start in range(8)]
     # Released together, so that the calls overlap inside the table.
     barrier = threading.Barrier(len(parts), timeout=30)
+
+    def intern(part):
+        entries = pa.array(part)
+        barrier.wait()
+        return table.intern(entries).tolist()
+
     with ThreadPoolExecutor(len(parts)) as pool:
-        results = list(pool.map(lambda part: intern(table, part, barrier.wait), parts))
-    stored = [name.encode() for name in table.names()]
+        results = list(pool.map(intern, parts))
+    stored = table.names()
     # Dense ids, one per distinct name, the same for every thread.
     assert len(table) == len(stored) == 7000 and len(set(stored)) == 7000
     assert [[stored[i] for i in ids] for ids in results] == parts
-    # Offsets that do not lie in the data are refused, and add no name.
-    data, ids = np.frombuffer(b"ab", np.uint8), np.empty(2, np.int32)
-    texts = "within data", "one more entry", "not decrease", "within data"
-    for match, bad in zip(texts, ([0, 1, 3], [0, 1], [1, 0, 2], [-1, 1, 2])):
-        with pytest.raises(ValueError, match=match):
-            table.intern(np.array(bad, np.int32), data, ids)
-    assert len(table) == 7000
 
 
 def test_name_table_takes_only_utf8_names():
-    table, rng = _core.NameTable(), np.random.default_rng(3)
-    names = "|A|A\0|é|e\u0301|\U0001f600|\ud7ff|\ue000|\U0010ffff".split("|")
-    assert intern(table, [name.encode() for name in names]) == list(range(len(names)))
-    assert table.names() == names
-    # Python's decoder decides what a name is: the table must agree with it on
-    # truncated, overlong, surrogate and out-of-range sequences.
-    alphabet = bytes.fromhex("00417f8090a0bfc0c2e0edeff0f4f5ff8f")
-    for _ in range(4000):
-        name = bytes(rng.choice(list(alphabet), rng.integers(1, 6)).tolist())
-        try:
-            text = name.decode()
-        except UnicodeDecodeError:
-            with pytest.raises(ValueError, match="valid UTF-8"):
-                intern(table, [name])
-        else:
-            (index,) = intern(table, [name])
-            assert table.names()[index] == text
-    # A rejected name leaves no trace, also among names that are stored.
-    known = len(table)
-    with pytest.raises(ValueError, match="valid UTF-8"):
-        intern(table, [b"new-name", b"be\xffta", b"never-reached"])
-    assert len(table) == known + 1 and table.names()[-1] == "new-name"
-    assert intern(table, [b"never-reached", b"new-name"]) == [known + 1, known]
+    table = _staging.NameTable(["A"])
+    assert table.intern(pa.array(["", None, "A", "\U0010ffff"])).tolist() == [
+        1,
+        -1,
+        0,
+        2,
+    ]
+    # A stray byte, and overlong, surrogate and out-of-range sequences.
+    for bad in (b"be\xffta", b"\xc0\x80", b"\xed\xa0\x80", b"\xf4\x90\x80\x80"):
+        data = pa.array([b"new", bad]).buffers()
+        with pytest.raises(ValueError, match="UTF8"):
+            table.intern(pa.StringArray.from_buffers(2, data[1], data[2]))
+    assert table.names() == ["A", "", "\U0010ffff"]
 
 
-def test_pack_xy_and_map_codes():
-    x, y = cp.asarray([[1.0, 2.0, 3.0], [4.0, 5.0, 0.1]], dtype=cp.float64)
-    for dtype in (cp.float32, cp.float64):
-        xy = cp.empty((3, 2), dtype)
-        _core.pack_xy(x, y, xy)
-        cp.testing.assert_array_equal(xy, cp.stack([x, y], axis=1).astype(dtype))
-    with pytest.raises(ValueError, match="same number of rows"):
-        _core.pack_xy(x, y, cp.empty((2, 2), cp.float32))
+def test_map_codes():
     # Two dictionaries around an empty segment; null and unknown codes drop out.
     codes = cp.asarray([0, 1, -1, 2, 1, 0, 3], dtype=cp.int32)
     rows, bounds = cp.asarray([[0, 4, 4, 7], [0, 2, 5, 8]], dtype=cp.int32)
@@ -121,30 +102,6 @@ def test_sort_csr_rows_renames_and_orders(index_dtype, group_entries):
         _core.sort_csr_rows(*device, int(max(rank)) + 1, **group)
         assert device[1].get().tolist() == columns[order].tolist()
         assert device[2].get().tolist() == np.array(data)[order].tolist()
-
-
-def test_overlap_emit_numbers_the_points_of_a_table_past_int32():
-    offsets = cp.arange(4, dtype=cp.int32)
-    corners = cp.asarray([[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]], cp.float32)
-    centers = cp.asarray([[0, 0], [1, 0], [3, 0]], cp.float32)
-    xy = cp.ascontiguousarray((centers[:, None] + corners[None]).reshape(-1, 2))
-    polys = cs.Polygons(offsets, 5 * offsets, xy)
-    points = cp.asarray([[0.5, 0.0], [30.0, 0.0], [3.0, 0.2]], dtype=cp.float32)
-    expected = cs.tl.overlap_pairs(points, polys).get().astype(np.int64)
-    index = polys.ensure_index()
-    args = (points, index.origin_x, index.origin_y, index.cell_size_x)
-    args += (index.cell_size_y, index.nx, index.ny, index.grid_offsets, index.poly_ids)
-    args += (index.aabbs, polys.part_offsets, polys.ring_offsets, polys.points_xy)
-    args += (cp.empty(4, cp.int64),)
-    # The hits that counting records in the masks are written without a test.
-    masks = cp.empty(3, cp.int64)
-    count = _core.overlap_count_and_scan(*args, out_masks=masks)
-    assert count == len(expected) == 3
-    base, pairs = 2**33, cp.empty((count, 2), cp.int64)
-    _core.overlap_emit(*args, pairs, point_base=base, masks=masks)
-    np.testing.assert_array_equal(pairs.get() - [base, 0], expected)
-    with pytest.raises(OverflowError, match="int64 out_pairs"):
-        _core.overlap_emit(*args, cp.empty((count, 2), cp.int32), point_base=base)
 
 
 def test_aggregate_to_cells_zero_cells_exact_num_genes_and_key_widths():
@@ -195,26 +152,9 @@ def test_overlap_emit_point_base_boundaries():
     rings = cp.asarray([0, 5], dtype=cp.int32)
     xy = cp.asarray([[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]], dtype=cp.float32)
     polys = cs.Polygons(offsets, rings, xy)
-    index = polys.ensure_index()
 
     def make_args(pts):
-        off = cp.empty(len(pts) + 1, dtype=cp.int64)
-        return (
-            pts,
-            index.origin_x,
-            index.origin_y,
-            index.cell_size_x,
-            index.cell_size_y,
-            index.nx,
-            index.ny,
-            index.grid_offsets,
-            index.poly_ids,
-            index.aabbs,
-            polys.part_offsets,
-            polys.ring_offsets,
-            polys.points_xy,
-            off,
-        )
+        return *grid_args(pts, polys), cp.empty(len(pts) + 1, dtype=cp.int64)
 
     # N = 1, point_base = INT32_MAX fits in int32 out_pairs.
     one = cp.asarray([[0.0, 0.0]], dtype=cp.float32)
@@ -282,54 +222,20 @@ def test_soa_query_bindings_match_aos(pt_dtype, poly_dtype):
     centers = cp.asarray([[0, 0], [1, 0]], poly_dtype)
     xy = cp.ascontiguousarray((centers[:, None] + corners[None]).reshape(-1, 2))
     polys = cs.Polygons(offsets, 5 * offsets, xy)
-    idx = polys.ensure_index()
 
     pts = cp.asarray([[0.5, 0.0], [3.0, 0.0], [-0.5, 0.5]], dtype=pt_dtype)
     px, py = cp.ascontiguousarray(pts[:, 0]), cp.ascontiguousarray(pts[:, 1])
     out = cp.empty(len(pts), dtype=cp.int32)
-    _core.assign_points_xy(
-        px,
-        py,
-        idx.origin_x,
-        idx.origin_y,
-        idx.cell_size_x,
-        idx.cell_size_y,
-        idx.nx,
-        idx.ny,
-        idx.grid_offsets,
-        idx.poly_ids,
-        idx.aabbs,
-        polys.part_offsets,
-        polys.ring_offsets,
-        polys.points_xy,
-        out,
-        0,
-        0,
-    )
+    args = grid_args(px, polys)
+    _core.assign_points(*args, out, points_y=py)
     expected_labels = cs.tl.assign_points(pts.astype(poly_dtype), polys)
     cp.testing.assert_array_equal(out, expected_labels)
 
     off = cp.empty(len(pts) + 1, dtype=cp.int64)
     masks = cp.empty(len(pts), dtype=cp.int64)
-    args = (
-        px,
-        py,
-        idx.origin_x,
-        idx.origin_y,
-        idx.cell_size_x,
-        idx.cell_size_y,
-        idx.nx,
-        idx.ny,
-        idx.grid_offsets,
-        idx.poly_ids,
-        idx.aabbs,
-        polys.part_offsets,
-        polys.ring_offsets,
-        polys.points_xy,
-        off,
-    )
-    count = _core.overlap_count_and_scan_xy(*args, 0, 0, masks)
+    args = *args, off
+    count = _core.overlap_count_and_scan(*args, 0, 0, masks, py)
     pairs = cp.empty((count, 2), dtype=cp.int64)
-    _core.overlap_emit_xy(*args, pairs, 0, 0, 0, 10, masks)
+    _core.overlap_emit(*args, pairs, 0, 0, 0, 2**33, masks, py)
     expected_pairs = cs.tl.overlap_pairs(pts.astype(poly_dtype), polys).get()
-    np.testing.assert_array_equal(pairs.get() - [10, 0], expected_pairs)
+    np.testing.assert_array_equal(pairs.get() - [2**33, 0], expected_pairs)

@@ -494,31 +494,14 @@ def test_float64_nan_coordinates_never_match(predicate):
 
     # A polygon with a NaN vertex must not fabricate phantom crossings even if
     # the raw kernel is called directly without Polygons.validate().
-    index = polys.ensure_index()
     bad_xy = sq.copy()
     bad_xy[1, 0] = cp.nan
     out = cp.empty(len(pts), dtype=cp.int32)
     from cuspa import _core
+    from cuspa.tl._assign import _grid_args
 
-    pred_code = 1 if predicate == "intersects" else 0
-    _core.assign_points(
-        pts,
-        index.origin_x,
-        index.origin_y,
-        index.cell_size_x,
-        index.cell_size_y,
-        index.nx,
-        index.ny,
-        index.grid_offsets,
-        index.poly_ids,
-        index.aabbs,
-        polys.part_offsets,
-        polys.ring_offsets,
-        bad_xy,
-        out,
-        pred_code,
-        0,
-    )
+    grid = _grid_args(polys, 0)[:-1]
+    _core.assign_points(pts, *grid, bad_xy, out, int(predicate == "intersects"), 0)
     assert out[:3].get().tolist() == [-1, -1, -1]
 
 

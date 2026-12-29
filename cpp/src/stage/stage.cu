@@ -14,37 +14,6 @@ namespace nb = nanobind;
 namespace cuspa {
 
 template <typename Device>
-void pack_xy_entry(DeviceArray<Device> x,
-                   DeviceArray<Device> y,
-                   DeviceArray<Device> out_xy,
-                   std::uintptr_t stream_handle) {
-  _require_1d(x, "x");
-  _require_1d(y, "y");
-  _require_2xy(out_xy, "out_xy");
-  if (x.dtype() != y.dtype())
-    throw std::invalid_argument("x and y must share a dtype");
-  if (x.shape(0) != y.shape(0) || x.shape(0) != out_xy.shape(0))
-    throw std::invalid_argument("x, y and out_xy must have the same number of rows");
-
-  auto const n      = static_cast<std::int64_t>(x.shape(0));
-  auto const stream = reinterpret_cast<cudaStream_t>(stream_handle);
-  auto const run    = [&](auto const* xs, auto const* ys) {
-    if (out_xy.dtype() == nb::dtype<float>())
-      run_pack_xy(xs, ys, n, static_cast<float*>(out_xy.data()), stream);
-    else if (out_xy.dtype() == nb::dtype<double>())
-      run_pack_xy(xs, ys, n, static_cast<double*>(out_xy.data()), stream);
-    else
-      throw std::invalid_argument("out_xy must be float32 or float64");
-  };
-  if (x.dtype() == nb::dtype<float>())
-    run(static_cast<float const*>(x.data()), static_cast<float const*>(y.data()));
-  else if (x.dtype() == nb::dtype<double>())
-    run(static_cast<double const*>(x.data()), static_cast<double const*>(y.data()));
-  else
-    throw std::invalid_argument("x and y must be float32 or float64");
-}
-
-template <typename Device>
 void map_codes_entry(DeviceArray<Device> codes,
                      DeviceArray<Device> segment_rows,
                      DeviceArray<Device> segment_luts,
@@ -139,14 +108,6 @@ void sort_csr_rows_entry(DeviceArray<Device> indptr,
 
 template <typename Device>
 void bind_stage_device(nb::module_& m) {
-  m.def("pack_xy",
-        &cuspa::pack_xy_entry<Device>,
-        nb::call_guard<nb::gil_scoped_release>(),
-        nb::arg("x"),
-        nb::arg("y"),
-        nb::arg("out_xy"),
-        nb::arg("stream") = std::uintptr_t{0},
-        "Interleave x and y columns into (N, 2) coordinates, casting to its dtype.");
   m.def("map_codes",
         &cuspa::map_codes_entry<Device>,
         nb::call_guard<nb::gil_scoped_release>(),

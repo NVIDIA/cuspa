@@ -47,7 +47,6 @@ NB_MODULE(_core, m) {
   cuspa::bind_aggregate_ops(m);
   cuspa::bind_host_plan(m);
   cuspa::bind_stage_ops(m);
-  cuspa::bind_name_table(m);
   m.def("synchronize_stream",
         &cuspa::synchronize_stream,
         nb::call_guard<nb::gil_scoped_release>(),

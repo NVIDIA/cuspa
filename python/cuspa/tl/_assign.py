@@ -46,6 +46,25 @@ def _as_2d_xy(points: Any) -> Any:
     raise ValueError(f"expected (N, 2) or (2N,) xy tensor, got shape {shape}")
 
 
+def _grid_args(polygons: Polygons, stream: int) -> tuple:
+    """The arguments that every query kernel takes after the points."""
+    idx = polygons.ensure_index(stream=stream)
+    return (
+        idx.origin_x,
+        idx.origin_y,
+        idx.cell_size_x,
+        idx.cell_size_y,
+        idx.nx,
+        idx.ny,
+        idx.grid_offsets,
+        idx.poly_ids,
+        idx.aabbs,
+        polygons.part_offsets,
+        polygons.ring_offsets,
+        _as_2d_xy(polygons.points_xy),
+    )
+
+
 def _empty_like(ref: Any, shape, dtype: str) -> Any:
     mod = _array_mod(ref)
     if mod == "cupy":
@@ -213,12 +232,11 @@ def _staged(plan, polygons, predicate, stream, out=None):
     edge_flag = _predicate_flag(predicate)
     _require_stream(stream)
     coords = polygons.points_xy
-    poly_xy = _as_2d_xy(coords)
     queue = cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null
     # A slot carries the labels of a batch back, or a page of its pairs.
     width = 4 if out is not None else 16
     with coords.device, queue, _staging.Stage(plan, cp, result_bytes=width) as stage:
-        idx = polygons.ensure_index(stream=stream)
+        grid = _grid_args(polygons, stream)
         # Labels, or the hits that counting the pairs has found already.
         work = cp.empty(stage.batch_rows, cp.int32 if out is not None else cp.int64)
         pairs = _staging.HostPairs(stage, sum(plan.rows)) if out is None else None
@@ -228,25 +246,7 @@ def _staged(plan, polygons, predicate, stream, out=None):
             for (x, y), _ in stage.columns():
                 n = len(x)
                 if out is not None:
-                    _core.assign_points_xy(
-                        x,
-                        y,
-                        idx.origin_x,
-                        idx.origin_y,
-                        idx.cell_size_x,
-                        idx.cell_size_y,
-                        idx.nx,
-                        idx.ny,
-                        idx.grid_offsets,
-                        idx.poly_ids,
-                        idx.aabbs,
-                        polygons.part_offsets,
-                        polygons.ring_offsets,
-                        poly_xy,
-                        work[:n],
-                        edge_flag,
-                        stream,
-                    )
+                    _core.assign_points(x, *grid, work[:n], edge_flag, stream, y)
                     stage.download(work[:n], out[start : start + n])
                 else:
                     pages = _overlap_pages(
@@ -364,12 +364,11 @@ def assign_points(
         )
         return _collect_host(labels, np.int32, size=rows, out=out)
     points_xy = _as_2d_xy(points)
-    poly_xy = _as_2d_xy(polygons.points_xy)
     _require_stream(stream)
     _validate_query_arrays(points_xy, polygons, out)
 
     edge_flag = _predicate_flag(predicate)
-    idx = polygons.ensure_index(stream=stream)
+    grid = _grid_args(polygons, stream)
     n = int(points_xy.shape[0])
     if out is None:
         try:
@@ -386,24 +385,7 @@ def assign_points(
         # An empty array names no managed memory, which the kernels take apart.
         return out
 
-    _core.assign_points(
-        points_xy,
-        idx.origin_x,
-        idx.origin_y,
-        idx.cell_size_x,
-        idx.cell_size_y,
-        idx.nx,
-        idx.ny,
-        idx.grid_offsets,
-        idx.poly_ids,
-        idx.aabbs,
-        polygons.part_offsets,
-        polygons.ring_offsets,
-        poly_xy,
-        out,
-        edge_flag,
-        stream,
-    )
+    _core.assign_points(points_xy, *grid, out, edge_flag, stream)
     return out
 
 
@@ -467,70 +449,32 @@ def overlap_pairs(
 
 
 def _overlap_pages(points, polygons, predicate, stream, max_pairs, *, at=0, masks=None):
-    poly_xy = _as_2d_xy(polygons.points_xy)
     _require_stream(stream)
-    soa = isinstance(points, tuple)
-    if soa:
-        px, py = points
-        mod = _require_array(px, "points_x", ndim=1, dtype=("float32", "float64"))
-        if mod != _array_mod(polygons.points_xy):
-            raise TypeError(
-                "points and polygon buffers must use the same array provider"
-            )
-        dev = _array_device(px)
-        if dev != _array_device(polygons.points_xy):
-            raise TypeError("points and polygon buffers must use the same CUDA device")
-        _require_array(
-            py, "points_y", ndim=1, dtype=_dtype_name(px), module=mod, device=dev
-        )
-        n = int(px.shape[0])
-        if int(py.shape[0]) != n:
-            raise ValueError("points_x and points_y must have the same length")
-        ref = px
-        point_args = (px, py)
-        count_fn = _core.overlap_count_and_scan_xy
-        emit_fn = _core.overlap_emit_xy
+    y = None
+    if isinstance(points, tuple):
+        points, y = points  # Of a staged read, whose plan fits the polygons.
     else:
-        points_xy = _as_2d_xy(points)
-        _validate_query_arrays(points_xy, polygons)
-        n = int(points_xy.shape[0])
-        ref = points_xy
-        point_args = (points_xy,)
-        count_fn = _core.overlap_count_and_scan
-        emit_fn = _core.overlap_emit
+        points = _as_2d_xy(points)
+        _validate_query_arrays(points, polygons)
+    n = int(points.shape[0])
     if n > 2**31 - 1:
         raise OverflowError("overlap_pairs supports at most 2^31-1 input points")
 
-    idx = polygons.ensure_index(stream=stream)
+    grid = _grid_args(polygons, stream)
     edge_flag = _predicate_flag(predicate)
     if n == 0:
         if masks is None:
-            yield _empty_int32_like(ref, (0, 2))
+            yield _empty_int32_like(points, (0, 2))
         return
 
     # int64 offsets let the total pair count exceed 2^31-1.
-    offsets = _empty_like(ref, n + 1, "int64")
-    args = (
-        *point_args,
-        idx.origin_x,
-        idx.origin_y,
-        idx.cell_size_x,
-        idx.cell_size_y,
-        idx.nx,
-        idx.ny,
-        idx.grid_offsets,
-        idx.poly_ids,
-        idx.aabbs,
-        polygons.part_offsets,
-        polygons.ring_offsets,
-        poly_xy,
-        offsets,
-    )
+    offsets = _empty_like(points, n + 1, "int64")
+    args = points, *grid, offsets
     # The hits recorded in masks while counting are not tested again.
-    count = int(count_fn(*args, edge_flag, stream, masks))
+    count = int(_core.overlap_count_and_scan(*args, edge_flag, stream, masks, y))
     if count == 0:
         if masks is None:
-            yield _empty_int32_like(ref, (0, 2))
+            yield _empty_int32_like(points, (0, 2))
         return
     limit = min(max_pairs, count) if max_pairs else count
     first = 0
@@ -538,11 +482,11 @@ def _overlap_pages(points, polygons, predicate, stream, max_pairs, *, at=0, mask
         n_pairs = min(limit, count - first)
         try:
             if masks is None:
-                pairs = _empty_int32_like(ref, (n_pairs, 2))
+                pairs = _empty_int32_like(points, (n_pairs, 2))
             else:
                 # A staged read numbers the points of the whole table. Its
                 # pages are of one size, so each takes the block of the last.
-                pairs = _empty_like(ref, (min(limit, count), 2), "int64")[:n_pairs]
+                pairs = _empty_like(points, (min(limit, count), 2), "int64")[:n_pairs]
         except (MemoryError, RuntimeError) as error:
             # A staged read leaves a device this full to the bounded batches.
             smaller = max_pairs is not None and n_pairs >= 2 and masks is None
@@ -550,7 +494,7 @@ def _overlap_pages(points, polygons, predicate, stream, max_pairs, *, at=0, mask
                 raise
             limit = n_pairs // 2
             continue
-        emit_fn(*args, pairs, edge_flag, stream, first, at, masks)
+        _core.overlap_emit(*args, pairs, edge_flag, stream, first, at, masks, y)
         yield pairs
         first += n_pairs
         del pairs

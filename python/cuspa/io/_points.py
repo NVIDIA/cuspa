@@ -134,13 +134,8 @@ def _converted(convert, part):
 
 def _computed(frame, columns):
     """Return ``columns`` of a Dask frame as pandas, each partition computed once."""
-    import dask
-
-    if _steps(frame) == "whole":
-        # Only compute() itself gives its order of the rows that a sort finds equal.
-        return _pandas(_select(frame.compute(), columns))
-    join, options = frame.__dask_postcompute__()
-    return _pandas(join(list(dask.compute(*_delayed(frame, columns))), *options))
+    # Only compute() itself gives its order of the rows that a sort finds equal.
+    return _pandas(_select(frame.compute(), columns))
 
 
 def _settled(frame, columns):
@@ -666,46 +661,10 @@ def _row_masks(plan, keep, tested):
     import pyarrow as pa
     import pyarrow.dataset as ds
 
-    base_columns = {"keep": keep}
-
-    def _unchecked_tested(i):
-        """Return tested columns whose null-freeness is not proven by statistics."""
-        if not tested:
-            return ()
-        piece = plan.pieces[i]
-        meta = piece.metadata
-        rg_info = piece.row_groups
-        if meta is None or not rg_info or len(rg_info) != 1:
-            return tested
-        rg = meta.row_group(rg_info[0].id)
-        names = meta.schema.names
-        if len(names) != rg.num_columns:
-            return tested
-        name_to_idx = {}
-        for idx, col_name in enumerate(names):
-            name_to_idx[col_name] = None if col_name in name_to_idx else idx
-        need = []
-        for name in tested:
-            idx = name_to_idx.get(name)
-            if idx is None:
-                need.append(name)
-                continue
-            chunk = rg.column(idx)
-            if chunk.is_stats_set and chunk.statistics.has_null_count:
-                if chunk.statistics.null_count:
-                    raise _Unsupported("tested column contains nulls")
-            else:
-                need.append(name)
-        return need
+    columns = {"keep": keep} | {f"tested {name}": ds.field(name) for name in tested}
 
     def mask(i):
         """The rows that row group ``i`` keeps."""
-        unchecked = _unchecked_tested(i)
-        columns = (
-            base_columns | {f"tested {name}": ds.field(name) for name in unchecked}
-            if unchecked
-            else base_columns
-        )
         try:
             table = plan.read(i, columns)
         except (pa.ArrowNotImplementedError, pa.ArrowTypeError, OSError) as exc:

@@ -15,44 +15,12 @@ import numpy as np
 import pandas as pd
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
+from _readers import _assert_counts, _labels, _polygons, _table
 
 import cuspa as cs
 from cuspa import _core
 from cuspa.io._spatialdata import transcripts_from_spatialdata
 from cuspa.tl import _assign
-
-
-def _polygons(dtype=cp.float32):
-    """Return the squares [0, 10]^2 and [20, 30]^2."""
-    square = np.array([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]])
-    return cs.Polygons(
-        cp.asarray([0, 1, 2], cp.int32),
-        cp.asarray([0, 5, 10], cp.int32),
-        cp.asarray(np.concatenate([square, square + 20]), dtype),
-    )
-
-
-def _table(rows=400, genes=("a", "b", "c", "d")):
-    rng = np.random.default_rng(3)
-    xy = rng.uniform(0, 30, (rows, 2)).astype(np.float32)
-    return pd.DataFrame(
-        {
-            "x": xy[:, 0],
-            "y": xy[:, 1],
-            "quality_score": rng.uniform(0, 40, rows).astype(np.float32),
-            "feature_name": np.asarray(genes, object)[
-                rng.integers(0, len(genes), rows)
-            ],
-        }
-    )
-
-
-def _labels(frame):
-    """Label the rows of a pandas frame without cuspa."""
-    x, y = frame["x"].to_numpy(), frame["y"].to_numpy()
-    low = (x > 0) & (x < 10) & (y > 0) & (y < 10)
-    high = (x > 20) & (x < 30) & (y > 20) & (y < 30)
-    return np.where(low, 0, np.where(high, 1, -1))
 
 
 def _assert_transcripts(tx, expected):
@@ -78,7 +46,7 @@ def _assert_transcripts(tx, expected):
 )
 @pytest.mark.parametrize("source", ["memory", "files", "arrow files"])
 def test_partitions_hold_the_rows_that_compute_gives(tmp_path, source, step):
-    frame = dd.from_pandas(_table(), npartitions=8)
+    frame = dd.from_pandas(_table(400), npartitions=8)
     if source != "memory":
         frame.to_parquet(tmp_path)
         options = {"filesystem": "arrow"} if source == "arrow files" else {}
@@ -119,18 +87,12 @@ def test_every_partition_names_its_genes(tmp_path, how):
     expected = frame.compute()
     _assert_transcripts(transcripts_from_spatialdata({"t": frame}, "t"), expected)
 
-    csr = cs.tl.aggregate_to_cells(frame, _polygons())
-    cells = _labels(expected)
-    for cell in range(2):
-        counts = expected["feature_name"].astype(object)[cells == cell].value_counts()
-        row = slice(csr.indptr[cell], csr.indptr[cell + 1])
-        names = [csr.gene_names[i] for i in csr.indices[row]]
-        assert dict(zip(names, csr.data[row], strict=True)) == counts.to_dict()
+    _assert_counts(frame, expected)
 
 
 @pytest.mark.parametrize("extra", [False, True])
 def test_a_batch_may_be_a_dict_of_columns(extra):
-    table = _table()
+    table = _table(400)
     batch = {"x": table.x.to_numpy(), "y": table.y.to_numpy()}
     if extra:
         batch["gene"] = np.zeros(len(table), np.int32)
@@ -171,14 +133,14 @@ def test_filtered_points_whose_column_name_holds_another(tmp_path):
         part = table.iloc[20 * i : 20 * (i + 1)].assign(a=0, b=1)
         part.to_parquet(tmp_path / f"part.{i:02}.parquet")
     points = dd.read_parquet(tmp_path)
-    good = points[points.quality_score >= 20]
+    good = points[points.qv >= 20]
     _assert_transcripts(transcripts_from_spatialdata({"t": good}, "t"), good.compute())
 
 
 @pytest.mark.parametrize("kind", [pd.Index, np.array], ids=["index", "array"])
 @pytest.mark.parametrize("parquet", [False, True])
 def test_columns_may_be_renamed_with_an_array(tmp_path, kind, parquet):
-    table = _table()[["x", "y"]]
+    table = _table(400)[["x", "y"]]
     stored = table.rename(columns={"x": "x_location", "y": "y_location"})
     if parquet:
         stored.to_parquet(tmp_path / "points.parquet", row_group_size=100)
@@ -198,7 +160,7 @@ def test_a_frame_is_computed_once():
         # An answer that changes from one computation to the next.
         return part.sample(frac=0.5)
 
-    table = _table()
+    table = _table(400)
     frame = dd.from_pandas(table, npartitions=4)
     frame = frame.map_partitions(count, meta=frame._meta)
     calls.clear()
@@ -209,7 +171,7 @@ def test_a_frame_is_computed_once():
 
 
 def test_a_filter_on_a_delta_encoded_gene_column(tmp_path):
-    table = _table()
+    table = _table(400)
     path = tmp_path / "points.parquet"
     pq.write_table(
         pa.Table.from_pandas(table, preserve_index=False),
@@ -231,7 +193,7 @@ def test_a_filter_on_a_delta_encoded_gene_column(tmp_path):
 @pytest.mark.parametrize("gene_column", [None, "feature_name"])
 def test_dask_cudf_points(gene_column):
     pytest.importorskip("dask_cudf")
-    table = _table()
+    table = _table(400)
     frame = dd.from_pandas(table, npartitions=3).to_backend("cudf")
     tx = transcripts_from_spatialdata({"t": frame}, "t", gene_column=gene_column)
     np.testing.assert_array_equal(tx.xy.get(), table[["x", "y"]])
@@ -248,7 +210,7 @@ def test_dask_cudf_points(gene_column):
 
 @pytest.mark.parametrize("name", ["scanner", "schema", "to_batches", "to_pandas"])
 def test_pandas_columns_named_like_arrow_attributes(name):
-    table = _table()
+    table = _table(400)
     frame = table.assign(**{name: 1})
     polygons = _polygons()
     labels = cs.tl.assign_points(frame, polygons)
@@ -268,7 +230,7 @@ def managed():
 @pytest.mark.parametrize("categorical", [False, True])
 @pytest.mark.parametrize("case", ["outside", "empty partition", "no gene"])
 def test_managed_memory_takes_results_without_entries(tmp_path, case, categorical):
-    table = _table()
+    table = _table(400)
     if case == "outside":
         table[["x", "y"]] += 1000
     elif case == "no gene":
@@ -280,9 +242,9 @@ def test_managed_memory_takes_results_without_entries(tmp_path, case, categorica
         part.to_parquet(tmp_path / f"part.{i}.parquet")
     points = dd.read_parquet(tmp_path)
     if case == "empty partition":
-        table["quality_score"] = np.where(np.arange(400) < 200, 0, 30).astype("f4")
+        table["qv"] = np.where(np.arange(400) < 200, 0, 30).astype("f4")
         points = dd.from_pandas(table, npartitions=2)
-        points = points[points.quality_score >= 20]
+        points = points[points.qv >= 20]
         table = table.iloc[200:]
     polygons = _polygons()
     inside = int((_labels(table) >= 0).sum())

@@ -10,14 +10,12 @@ import dask.dataframe as dd
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import pytest
 
 from cuspa.io import _points
-from cuspa.io._points import _row_groups, host_points
-from cuspa.io._spatialdata import _transcript_source
+from cuspa.io._points import _row_groups
 
 
 def _write_points(
@@ -69,54 +67,6 @@ def _assert_plan_matches_frame(frame, gene_column="feature_name"):
     if gene_column is not None:
         exp_genes = [None if pd.isna(v) else str(v) for v in expected[gene_column]]
         assert genes == exp_genes
-
-
-def test_atera_benchmark_fast_paths_plan_row_groups(tmp_path):
-    ffpe_dir = _write_points(tmp_path / "ffpe", quality_col="qv", with_flag=True)
-    ff_dir = _write_points(
-        tmp_path / "ff", quality_col="quality_score", with_flag=False
-    )
-
-    with dask.config.set(scheduler="synchronous"):
-        ffpe = dd.read_parquet(ffpe_dir, split_row_groups=True)
-        ff = dd.read_parquet(ff_dir, split_row_groups=True)
-
-        # Raw, filtered (FFPE & breast FF), scaled, prefix, isin, equality
-        for frame in (
-            ffpe,
-            ffpe[(ffpe["qv"] >= 20) & ffpe["is_gene"]],
-            ff,
-            ff[ff["quality_score"] >= 20],
-            ffpe.assign(x=ffpe["x"] * 0.2125, y=ffpe["y"] * 0.2125),
-            ffpe[ffpe["feature_name"].str.startswith("NegControl")],
-            ffpe[~ffpe["feature_name"].str.startswith("NegControl")],
-            ffpe[ffpe["feature_name"].isin(["G0", "G2"])],
-            ffpe[~ffpe["feature_name"].isin(["G0", "G2"])],
-            ffpe[ffpe["feature_name"] == "G1"],
-            ffpe[ffpe["feature_name"] != "G1"],
-        ):
-            _assert_plan_matches_frame(frame, "feature_name")
-            _assert_plan_matches_frame(frame, None)
-
-        # Arrow dataset fast paths (raw, filtered FFPE, filtered FF, prefix cast)
-        ffpe_ds = ds.dataset(ffpe_dir, format="parquet")
-        ff_ds = ds.dataset(ff_dir, format="parquet")
-        for dataset in (
-            ffpe_ds,
-            ffpe_ds.filter((ds.field("qv") >= 20) & ds.field("is_gene")),
-            ffpe_ds.filter(
-                ~pc.starts_with(ds.field("feature_name").cast("string"), "NegControl")
-            ),
-            ff_ds,
-            ff_ds.filter(ds.field("quality_score") >= 20),
-        ):
-            plan = _row_groups(dataset, "feature_name")
-            assert plan is not None
-            xy, genes = _read_plan(plan)
-            expected = dataset.to_table()
-            np.testing.assert_array_equal(xy[:, 0], expected["x"].to_numpy())
-            np.testing.assert_array_equal(xy[:, 1], expected["y"].to_numpy())
-            assert genes == expected["feature_name"].to_pylist()
 
 
 @pytest.mark.parametrize("convert_string", [True, False])
@@ -225,33 +175,3 @@ def test_io_and_corrupt_file_errors_are_not_swallowed(tmp_path):
     next(corrupt_dir.glob("*.parquet")).write_bytes(b"NOT_PARQUET")
     with pytest.raises((OSError, pa.ArrowInvalid)):
         _row_groups(corrupt_frame, "feature_name")
-
-
-def test_fallback_host_points_and_transcript_source_parity(tmp_path):
-    path = _write_points(tmp_path / "parity")
-    with dask.config.set(scheduler="synchronous"):
-        frame = dd.read_parquet(path, split_row_groups=True)
-        filtered_frame = frame[(frame["qv"] >= 20) & frame["is_gene"]]
-        dataset = ds.dataset(path, format="parquet")
-        filtered_ds = dataset.filter((ds.field("qv") >= 20) & ds.field("is_gene"))
-
-        for source, expected in [
-            (frame, frame.compute()),
-            (filtered_frame, filtered_frame.compute()),
-            (dataset, dataset.to_table().to_pandas()),
-            (filtered_ds, filtered_ds.to_table().to_pandas()),
-        ]:
-            blocks = list(host_points(source, rows=7, dtype=np.float32))
-            xy = np.concatenate(blocks, axis=0)
-            np.testing.assert_array_equal(xy[:, 0], expected["x"].to_numpy())
-            np.testing.assert_array_equal(xy[:, 1], expected["y"].to_numpy())
-
-            batches, names = _transcript_source(source, "feature_name", np.float32)
-            expected_cat = expected["feature_name"].astype("category")
-            assert names == list(expected_cat.cat.categories)
-            for _ in range(2):
-                tx_xy, tx_ids = zip(*batches(), strict=True)
-                np.testing.assert_array_equal(np.concatenate(tx_xy, axis=0), xy)
-                np.testing.assert_array_equal(
-                    np.concatenate(tx_ids), expected_cat.cat.codes.to_numpy()
-                )

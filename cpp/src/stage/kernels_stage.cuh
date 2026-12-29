@@ -16,33 +16,12 @@
 
 namespace cuspa {
 
-// --- Staged table columns → query inputs ------------------------------------
-//
-// A reader uploads the x, y and gene-code columns as it decoded them. These
-// kernels turn them into the interleaved coordinates and global gene ids the
-// query kernels take, so the host never touches a row twice.
+// --- Staged gene codes → global gene ids ------------------------------------
 
 constexpr int STAGE_BLOCK = 256;
 
 inline unsigned stage_grid(std::int64_t n) {
   return static_cast<unsigned>((n + STAGE_BLOCK - 1) / STAGE_BLOCK);
-}
-
-template <typename TI, typename TO>
-__global__ void pack_xy_kernel(TI const* x, TI const* y, std::int64_t n, TO* out_xy) {
-  auto const i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n)
-    return;
-  out_xy[2 * i + 0] = static_cast<TO>(x[i]);
-  out_xy[2 * i + 1] = static_cast<TO>(y[i]);
-}
-
-template <typename TI, typename TO>
-void run_pack_xy(TI const* x, TI const* y, std::int64_t n, TO* out_xy, cudaStream_t stream) {
-  if (n == 0)
-    return;
-  pack_xy_kernel<TI, TO><<<stage_grid(n), STAGE_BLOCK, 0, stream>>>(x, y, n, out_xy);
-  CS_CHECK(cudaGetLastError());
 }
 
 // Rows [segment_rows[s], segment_rows[s + 1]) hold codes into the lookup table
