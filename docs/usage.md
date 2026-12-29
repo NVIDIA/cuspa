@@ -42,7 +42,9 @@ cuSpa aggregates batches on the GPU while the counts and workspace fit.
 A points frame, Arrow dataset or iterable of NumPy batches returns a NumPy-backed
 CSR. CuPy batches return a device CSR while GPU memory permits. When GPU memory
 runs short, cuSpa determines the size of the host CSR and fills its arrays on
-a second pass. For a one-shot source, it retains the partial counts in host RAM.
+a second pass. For a one-shot source, cuSpa keeps partial counts in host RAM.
+If even the row offsets of a batch exceed GPU memory, it saves the cell labels
+and gene IDs for that batch on the host.
 
 Use `csr.to_cupy_csr()` or `csr.to_torch_sparse()` to create a framework-native
 sparse matrix.
@@ -61,11 +63,10 @@ csr = cs.tl.aggregate_to_cells(sdata.points["transcripts"], polygons)
 ```
 
 The resulting `csr.gene_names` gives the column order. For a plain Parquet-backed
-frame, cuSpa reads only coordinates and the requested gene column: by row group
-where that column is text, as the next section describes. For a frame that is
-read by partition, string gene labels require an initial gene-only scan to
-establish the vocabulary, and the largest computed source partition affects
-host memory use.
+frame, cuSpa reads only coordinates and the requested gene column. When reading
+by partition, cuSpa computes partitions that share an upstream task together.
+For example, if you shuffle a partition and then split it, both halves come
+from the same shuffle. Allow enough host memory for the largest such group.
 
 ## Points in Parquet files
 
@@ -94,6 +95,8 @@ A row filter is one mask, applied as `points[mask]`. It joins with `&`, `|` and
 with a Python number that its type holds exactly (a float32 column holds `20.5`
 but not `20.3`), and `==`, `!=`, `isin` or, for text, `str.startswith` with
 strings. The tested number and boolean columns hold no missing values.
+If the files use different pandas string types for a comparison or prefix
+test, cuSpa lets Dask apply the filter so each file keeps its null semantics.
 Coordinates are scaled by Python numbers in one `assign`. `Dataset.filter` takes
 any expression that Arrow evaluates; a text function of the gene column needs a
 cast, as in `pc.starts_with(ds.field("feature_name").cast("string"), "NegControl")`.
@@ -124,7 +127,9 @@ until `cupy.get_default_pinned_memory_pool().free_all_blocks()` frees them.
 
 `Polygons` validates its buffers at construction and caches derived AABBs and a
 uniform-grid index. Treat the buffers as immutable. After changing them in
-place, call `polygons.clear_cache()` before the next query.
+place, call `polygons.clear_cache()` before the next query. CuPy polygon
+buffers, the index and query batches can mix CUDA device and managed memory
+on the same GPU.
 
 The optional `stream=` argument is a raw CUDA stream handle used by the native
 kernels. Operations may synchronize it while sizing indexes or results. Keep

@@ -14,11 +14,10 @@ namespace nb = nanobind;
 
 namespace cuspa {
 
-template <typename Device>
-void compute_poly_aabbs_entry(DeviceArray<Device> part_offsets,
-                              DeviceArray<Device> ring_offsets,
-                              DeviceArray<Device> poly_points_xy,
-                              DeviceArray<Device> out_aabbs,
+void compute_poly_aabbs_entry(DeviceArray part_offsets,
+                              DeviceArray ring_offsets,
+                              DeviceArray poly_points_xy,
+                              DeviceArray out_aabbs,
                               std::uintptr_t stream_handle) {
   _require_1d(part_offsets, "part_offsets");
   _require_1d(ring_offsets, "ring_offsets");
@@ -61,8 +60,7 @@ void compute_poly_aabbs_entry(DeviceArray<Device> part_offsets,
   }
 }
 
-template <typename Device>
-std::int64_t compute_index_size_entry(DeviceArray<Device> aabbs,
+std::int64_t compute_index_size_entry(DeviceArray aabbs,
                                       double origin_x,
                                       double origin_y,
                                       double cell_size_x,
@@ -105,16 +103,15 @@ std::int64_t compute_index_size_entry(DeviceArray<Device> aabbs,
   throw std::invalid_argument("aabbs dtype must be float32 or float64");
 }
 
-template <typename Device>
-void build_index_entry(DeviceArray<Device> aabbs,
+void build_index_entry(DeviceArray aabbs,
                        double origin_x,
                        double origin_y,
                        double cell_size_x,
                        double cell_size_y,
                        std::int32_t nx,
                        std::int32_t ny,
-                       DeviceArray<Device> out_poly_ids,
-                       DeviceArray<Device> out_grid_offsets,
+                       DeviceArray out_poly_ids,
+                       DeviceArray out_grid_offsets,
                        std::uintptr_t stream_handle) {
   if (aabbs.ndim() != 2 || aabbs.shape(1) != 4)
     throw std::invalid_argument("aabbs must have shape (P, 4)");
@@ -167,10 +164,9 @@ void build_index_entry(DeviceArray<Device> aabbs,
   }
 }
 
-template <typename Device>
-void bind_index_device(nb::module_& m) {
+void bind_index_ops(nb::module_& m) {
   m.def("compute_poly_aabbs",
-        &cuspa::compute_poly_aabbs_entry<Device>,
+        &cuspa::compute_poly_aabbs_entry,
         nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("part_offsets"),
         nb::arg("ring_offsets"),
@@ -179,7 +175,7 @@ void bind_index_device(nb::module_& m) {
         nb::arg("stream") = std::uintptr_t{0});
 
   m.def("compute_index_size",
-        &cuspa::compute_index_size_entry<Device>,
+        &cuspa::compute_index_size_entry,
         nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("aabbs"),
         nb::arg("origin_x"),
@@ -191,7 +187,7 @@ void bind_index_device(nb::module_& m) {
         nb::arg("stream") = std::uintptr_t{0});
 
   m.def("build_index",
-        &cuspa::build_index_entry<Device>,
+        &cuspa::build_index_entry,
         nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("aabbs"),
         nb::arg("origin_x"),
@@ -203,11 +199,6 @@ void bind_index_device(nb::module_& m) {
         nb::arg("out_poly_ids"),
         nb::arg("out_grid_offsets"),
         nb::arg("stream") = std::uintptr_t{0});
-}
-
-void bind_index_ops(nb::module_& m) {
-  bind_index_device<nb::device::cuda>(m);
-  bind_index_device<nb::device::cuda_managed>(m);
 }
 
 }  // namespace cuspa

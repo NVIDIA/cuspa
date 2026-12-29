@@ -59,6 +59,73 @@ def test_partitions_of_a_size_hold_every_row(tmp_path, size):
     _assert_all_calls_match(frame, expected)
 
 
+def test_split_partitions_share_the_transformed_rows(monkeypatch):
+    import dask
+
+    # A repeatable stand-in for shuffling without a seed. Splitting two
+    # different permutations duplicates some rows and loses the others.
+    calls = []
+
+    def reorder(part):
+        key = part.index[0]
+        calls.append(key)
+        return part if calls.count(key) == 1 else part.iloc[::-1]
+
+    coords = np.tile([5.0, 5.0, 25.0, 25.0], 3)
+    table = pd.DataFrame(
+        {"x": coords, "y": coords, "feature_name": [f"g{i}" for i in range(12)]}
+    )
+    source = dd.from_pandas(table, npartitions=3)
+    shuffled = source.map_partitions(reorder, meta=source._meta, clear_divisions=True)
+    frame = shuffled.repartition(npartitions=6)
+    expected = frame.compute()
+    sizes, compute = [], dask.compute
+
+    def counted(*parts, **kwargs):
+        sizes.append(len(parts))
+        return compute(*parts, **kwargs)
+
+    monkeypatch.setattr(dask, "compute", counted)
+    # Dask can reuse equivalent expressions, including their call counters.
+    # Exercise all readers on one graph and check each read separately.
+    for call in (cs.tl.assign_points, cs.tl.overlap_pairs, cs.tl.aggregate_to_cells):
+        calls.clear()
+        sizes.clear()
+        if call is cs.tl.aggregate_to_cells:
+            _assert_counts(frame, expected)
+        else:
+            result = call(frame, _polygons())
+            labels = result if call is cs.tl.assign_points else result[:, 1]
+            np.testing.assert_array_equal(labels, _labels(expected))
+        assert sorted(calls) == [0, 4, 8]
+        assert sizes == [2, 2, 2]  # Independent input partitions stay separate.
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_text_filter_uses_each_files_null_semantics(tmp_path, reverse):
+    import dask
+
+    # The Arrow fields agree. Only pandas metadata distinguishes the two.
+    dtypes = ["string[python]", "object"]
+    for i, dtype in enumerate(dtypes[::-1] if reverse else dtypes):
+        table = pd.DataFrame(
+            {
+                "x": [1.0, 2.0, 3.0],
+                "y": [5.0] * 3,
+                "feature_name": ["a", "b", "c"],
+                "probe": pd.Series(["X", "Y", None], dtype=dtype),
+            }
+        )
+        table.to_parquet(tmp_path / f"part.{i}.parquet")
+    with dask.config.set({"dataframe.convert-string": False}):
+        frame = dd.read_parquet(tmp_path)
+        kept = frame[frame.probe != "X"]
+        expected = kept.compute()
+        assert len(expected) == 3
+        assert cs.io._points._row_groups(kept) is None
+        _assert_all_calls_match(kept, expected)
+
+
 def test_divisions_after_an_index_hold_every_row(tmp_path):
     table = _table()
     table["order"] = np.random.default_rng(0).permutation(len(table))

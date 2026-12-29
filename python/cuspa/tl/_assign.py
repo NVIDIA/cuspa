@@ -355,10 +355,13 @@ def assign_points(
             if out is not None and out.shape != (total,):
                 raise ValueError("out has the wrong shape")
             try:
-                target = np.empty(total, np.int32) if out is None else out
-                return _staged(plan, polygons, predicate, stream, target)
+                if out is None:
+                    out = np.empty(total, np.int32)
+                return _staged(plan, polygons, predicate, stream, out)
             except (MemoryError, _staging.Unreadable):
-                pass  # The bounded batches below take little memory and any file.
+                # Restart at row zero in the same label array, even if the
+                # staged reader already filled part of it.
+                del plan
         labels = _assignment_batches(
             points, polygons, predicate=predicate, stream=stream
         )

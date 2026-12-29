@@ -226,6 +226,45 @@ def managed():
         yield
 
 
+@pytest.mark.parametrize("managed_polygons", [True, False])
+@pytest.mark.parametrize("cached_index", [True, False])
+def test_host_queries_across_cuda_allocators(tmp_path, managed_polygons, cached_index):
+    """Polygon, index and batch allocations can use different memory kinds."""
+    device, unified = cp.get_default_memory_pool().malloc, cp.cuda.malloc_managed
+    with cp.cuda.using_allocator(unified if managed_polygons else device):
+        polygons = _polygons()
+        if cached_index:
+            polygons.ensure_index()
+
+    frame = pd.DataFrame(
+        {
+            "x": [5.0, 15.0, 25.0],
+            "y": [5.0, 15.0, 25.0],
+            "feature_name": ["b", "b", "a"],
+        }
+    )
+    frame.to_parquet(tmp_path / "points.parquet", row_group_size=1)
+    dataset = ds.dataset(tmp_path, format="parquet")
+    with cp.cuda.using_allocator(device if managed_polygons else unified):
+        for points in (dataset, frame):
+            assert cs.tl.assign_points(points, polygons).tolist() == [0, -1, 1]
+            assert cs.tl.overlap_pairs(points, polygons).tolist() == [[0, 0], [2, 1]]
+            counts = cs.tl.aggregate_to_cells(points, polygons)
+            assert counts.gene_names == ["a", "b"]
+            assert counts.indptr.tolist() == [0, 1, 2]
+            assert counts.indices.tolist() == [1, 0]
+            assert counts.data.tolist() == [1, 1]
+
+
+def test_mixed_cuda_arguments_still_reject_cpu_outputs():
+    with cp.cuda.using_allocator(cp.cuda.malloc_managed):
+        polygons = _polygons()
+    grid = _assign._grid_args(polygons, 0)
+    xy = cp.empty((0, 2), cp.float32)
+    with pytest.raises(TypeError, match="incompatible function arguments"):
+        _core.assign_points(xy, *grid, np.empty(0, np.int32))
+
+
 @pytest.mark.usefixtures("managed")
 @pytest.mark.parametrize("categorical", [False, True])
 @pytest.mark.parametrize("case", ["outside", "empty partition", "no gene"])

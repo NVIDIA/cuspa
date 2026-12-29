@@ -182,7 +182,7 @@ def test_native_binding_rejects_cpu_memory():
         "aggregate_to_cells",
     ],
 )
-def test_native_binding_exposes_cuda_and_managed_overloads(name):
+def test_native_binding_accepts_cuda_and_managed_arrays(name):
     signature = getattr(_core, name).__doc__
     assert "device='cuda'" in signature
     assert "device='cuda_managed'" in signature
@@ -521,3 +521,29 @@ def test_assign_points_staged_out_in_place_and_eager_shape_check(tmp_path):
     got = cs.tl.assign_points(dataset, polys, out=out)
     assert got is out
     assert out.tolist() == [0, -1, 0]
+
+
+@pytest.mark.parametrize("failure", ["memory", "decode"])
+def test_assign_reuses_host_labels_after_staged_failure(tmp_path, monkeypatch, failure):
+    import pyarrow as pa
+    import pyarrow.dataset as ds
+
+    from cuspa.tl import _assign
+
+    table = pa.table({"x": [0.0, 5.0, 0.25], "y": [0.0, 5.0, -0.25]})
+    ds.write_dataset(table, tmp_path, format="parquet")
+    points = ds.dataset(tmp_path, format="parquet")
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    allocated = []
+
+    def fail_after_first_label(plan, polygons, predicate, stream, out):
+        allocated.append(out)
+        out[0] = -9
+        if failure == "memory":
+            raise MemoryError
+        raise _assign._staging.Unreadable
+
+    monkeypatch.setattr(_assign, "_staged", fail_after_first_label)
+    labels = cs.tl.assign_points(points, polys)
+    assert labels is allocated[0]
+    assert labels.tolist() == [0, -1, 0]

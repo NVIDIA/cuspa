@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from itertools import batched
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -96,6 +97,36 @@ def _delayed(frame, columns):
     return [select(part, columns) for part in frame.to_delayed()]
 
 
+def _partition_groups(parts):
+    """Keep outputs sharing a Dask task in the same compute call, in row order.
+
+    Splitting a partition after a random transformation must split one result.
+    Follow each task's dependencies once, extending the group of its first
+    consumer whenever another partition also needs it. Shared literals are safe.
+    """
+    from dask.core import get_dependencies, istask
+
+    first = {}
+    last = list(range(len(parts)))
+    for i, part in enumerate(parts):
+        pending = [part.key]
+        while pending:
+            key = pending.pop()
+            if key in first:
+                last[first[key]] = i
+                continue
+            if istask(part.dask[key]):
+                first[key] = i
+            pending.extend(get_dependencies(part.dask, key))
+
+    start = end = 0
+    for i, limit in enumerate(last):
+        end = max(end, limit)
+        if i == end:
+            yield parts[start : i + 1]
+            start = i + 1
+
+
 def _partitions(frame, columns, convert=None, *, together=False):
     """Yield ``columns`` of a frame as pandas, partition by partition.
 
@@ -115,13 +146,15 @@ def _partitions(frame, columns, convert=None, *, together=False):
     import dask
 
     parts = _delayed(frame, columns)
-    # Of a step of the caller, Dask computes one partition at a time: it may need
-    # much memory. A read of a few columns of files does not.
-    count = _PARTITIONS_AT_ONCE if steps == "rows" else 1
-    count = max(1, len(parts)) if together else count
+    if together:
+        groups = (parts,)
+    elif steps == "rows":
+        groups = batched(parts, _PARTITIONS_AT_ONCE)
+    else:
+        groups = _partition_groups(parts)
     task = dask.delayed(_converted, pure=False)
-    for start in range(0, len(parts), count):
-        tasks = [task(convert, part) for part in parts[start : start + count]]
+    for group in groups:
+        tasks = [task(convert, part) for part in group]
         done = list(dask.compute(*tasks))
         while done:
             yield done.pop(0)  # Held by the caller alone.
@@ -521,8 +554,7 @@ def _arrow(step, frame, known, columns, steps):
     ``isin(names)``, ``==`` / ``!=``, or (for ``StringDtype``)
     ``str.startswith(text)``; and tests joined with ``&``, ``|`` and ``~``. ``known`` holds the stored names,
     the schema of the files and the dtypes of the frame. ``columns`` takes the
-    stored name of each number or boolean column that a step reads: pandas and
-    Arrow answer its test alike only where no value is missing. ``steps`` is an
+    stored name of each column whose null handling needs checking. ``steps`` is an
     ``itertools.count`` of the steps met.
     """
     import operator
@@ -640,9 +672,11 @@ def _arrow(step, frame, known, columns, steps):
                 and type(args[0]) is str
                 and value == {}
             ):
+                columns.append(stored)
                 expr = pc.starts_with(field, args[0])
                 return expr if mode == "na" else pc.coalesce(expr, False)
         elif name in ("EQ", "NE") and type(value) is str:
+            columns.append(stored)
             expr = field == value if name == "EQ" else field != value
             return expr if mode == "na" else pc.coalesce(expr, name == "NE")
     return None
@@ -823,6 +857,9 @@ def _planned(points, gene_column, *, dataset):
             if scale[axis] is None or factors != [source[axis]]:
                 return None
 
+    tested = set(tested)
+    text = {name for name in tested if _string_gene(schema, name)}
+    text_types = None
     pieces, rows = [], []
     for fragment in fragments:
         # The scan of a dataset casts a file that differs from its schema, and
@@ -838,10 +875,20 @@ def _planned(points, gene_column, *, dataset):
         meta = (not dataset and stated.pandas_metadata) or {}
         index = meta.get("index_columns", ())
         levels = meta.get("column_indexes", ())
+        # Arrow schema equality ignores pandas metadata. A nullable string
+        # propagates NA in comparisons where a str or object gives a boolean.
+        # The mask translated from the frame's dtype must fit every file.
+        current_types = {}
         for column in meta.get("columns", ()):
             col_name = column.get("name")
             if column.get("field_name", col_name) not in (col_name, *index):
                 return None
+            if col_name in text:
+                current_types[col_name] = column.get("numpy_type")
+        if text_types is None:
+            text_types = current_types
+        elif current_types != text_types:
+            return None
         for key in index:
             ok = (
                 key in stated.names
@@ -892,4 +939,4 @@ def _planned(points, gene_column, *, dataset):
         columns["gene"] = ds.field(gene_column)
     gene = gene_column is not None
     plan = RowGroups(pieces, rows, None, columns, dtype, gene, listed)
-    return plan if keep is None else _row_masks(plan, keep, sorted(set(tested)))
+    return plan if keep is None else _row_masks(plan, keep, sorted(tested - text))

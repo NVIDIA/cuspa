@@ -457,6 +457,60 @@ def test_one_shot_numpy_aggregate(wrapped, size):
     np.testing.assert_array_equal(csr.data, 2)
 
 
+@pytest.mark.parametrize("at", [0, 1, 2])
+def test_sequence_with_a_one_shot_pair_survives_merge_oom(monkeypatch, at):
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    points = np.zeros((2, 2), np.float32)
+    batches = [(points, np.full(2, i, np.int32)) for i in range(3)]
+    # A one-shot pair can occur before, at or after the failing merge.
+    batches[at] = iter(batches[at])
+
+    def merge(a, b, **kwargs):
+        if a is not None:
+            raise MemoryError("no room for merge")
+        return b
+
+    monkeypatch.setattr(aggregate_mod, "_merge_csr", merge)
+    csr = cs.tl.aggregate_to_cells(batches, polys, 3)
+    assert csr.indptr.tolist() == [0, 3]
+    assert csr.indices.tolist() == [0, 1, 2]
+    assert csr.data.tolist() == [2, 2, 2]
+
+
+@pytest.mark.parametrize("xp", [np, cp])
+@pytest.mark.parametrize("host_labels", [False, True])
+def test_one_shot_aggregate_when_indptr_exceeds_device_memory(
+    monkeypatch, xp, host_labels
+):
+    from cuspa.tl import _assign
+
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    polys.ensure_index()
+    points = xp.asarray([[0, 0], [0, 0], [5, 5]], dtype=xp.float32)
+    ids = xp.zeros(3, dtype=xp.int32)
+
+    def batches():
+        yield points, ids
+        ids.fill(1)  # A producer may reuse its storage.
+        yield points, ids
+
+    def full(*args):
+        raise MemoryError("no room for labels")
+
+    if host_labels:
+        monkeypatch.setattr(_assign, "_empty_int32_like", full)
+
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=1 << 20)
+    with cp.cuda.using_allocator(pool.malloc):
+        csr = cs.tl.aggregate_to_cells(batches(), polys, 2, num_cells=300_000)
+    assert isinstance(csr.indptr, np.ndarray)
+    assert csr.shape == (300_000, 2)
+    assert csr.indptr[0] == 0 and (csr.indptr[1:] == 2).all()
+    assert csr.indices.tolist() == [0, 1]
+    assert csr.data.tolist() == [2, 2]
+
+
 def test_host_csr_rejects_count_overflow_across_batches():
     key = np.zeros(1, np.int32)
     first = [(key, key, np.asarray([value], np.int32)) for value in (2**31 - 1, 1)]

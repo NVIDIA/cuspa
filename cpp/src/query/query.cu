@@ -19,21 +19,20 @@ namespace cuspa {
 
 // Shared precondition check used by the assign_points / overlap_pairs entries:
 // points are (N, 2), or the x of a table whose y is points_y, of any dtype.
-template <typename Device>
-static void _validate_query_inputs(DeviceArray<Device> const& points,
-                                   std::optional<DeviceArray<Device>> const& points_y,
+static void _validate_query_inputs(DeviceArray const& points,
+                                   std::optional<DeviceArray> const& points_y,
                                    double origin_x,
                                    double origin_y,
                                    double cell_size_x,
                                    double cell_size_y,
                                    std::int32_t nx,
                                    std::int32_t ny,
-                                   DeviceArray<Device> const& grid_offsets,
-                                   DeviceArray<Device> const& poly_ids,
-                                   DeviceArray<Device> const& poly_aabbs,
-                                   DeviceArray<Device> const& part_offsets,
-                                   DeviceArray<Device> const& ring_offsets,
-                                   DeviceArray<Device> const& poly_points_xy) {
+                                   DeviceArray const& grid_offsets,
+                                   DeviceArray const& poly_ids,
+                                   DeviceArray const& poly_aabbs,
+                                   DeviceArray const& part_offsets,
+                                   DeviceArray const& ring_offsets,
+                                   DeviceArray const& poly_points_xy) {
   if (points_y) {
     _require_1d(points, "points_x");
     _require_1d(*points_y, "points_y");
@@ -84,10 +83,10 @@ static void _check_point_base(std::int64_t N, std::int64_t point_base, bool wide
 }
 
 // Calls fn with a value of the polygon dtype and an accessor of the points.
-template <typename Device, typename Fn>
-static decltype(auto) _dispatch_points(DeviceArray<Device> const& points,
-                                       std::optional<DeviceArray<Device>> const& points_y,
-                                       DeviceArray<Device> const& poly_points_xy,
+template <typename Fn>
+static decltype(auto) _dispatch_points(DeviceArray const& points,
+                                       std::optional<DeviceArray> const& points_y,
+                                       DeviceArray const& poly_points_xy,
                                        Fn&& fn) {
   auto const run = [&](auto tag) {
     using T = decltype(tag);
@@ -104,24 +103,23 @@ static decltype(auto) _dispatch_points(DeviceArray<Device> const& points,
   return poly_points_xy.dtype() == nb::dtype<float>() ? run(float{}) : run(double{});
 }
 
-template <typename Device>
-void assign_points_entry(DeviceArray<Device> points,
+void assign_points_entry(DeviceArray points,
                          double origin_x,
                          double origin_y,
                          double cell_size_x,
                          double cell_size_y,
                          std::int32_t nx,
                          std::int32_t ny,
-                         DeviceArray<Device> grid_offsets,
-                         DeviceArray<Device> poly_ids,
-                         DeviceArray<Device> poly_aabbs,
-                         DeviceArray<Device> part_offsets,
-                         DeviceArray<Device> ring_offsets,
-                         DeviceArray<Device> poly_points_xy,
-                         DeviceArray<Device> out_cell_id,
+                         DeviceArray grid_offsets,
+                         DeviceArray poly_ids,
+                         DeviceArray poly_aabbs,
+                         DeviceArray part_offsets,
+                         DeviceArray ring_offsets,
+                         DeviceArray poly_points_xy,
+                         DeviceArray out_cell_id,
                          int edge_inclusive,
                          std::uintptr_t stream_handle,
-                         std::optional<DeviceArray<Device>> points_y) {
+                         std::optional<DeviceArray> points_y) {
   _validate_query_inputs(points,
                          points_y,
                          origin_x,
@@ -174,8 +172,7 @@ void assign_points_entry(DeviceArray<Device> points,
 
 // The hit masks of overlap_pairs, one uint64 per point carried as int64, or
 // null when the caller passes none.
-template <typename Device>
-static std::uint64_t* _masks_pointer(std::optional<DeviceArray<Device>> const& masks,
+static std::uint64_t* _masks_pointer(std::optional<DeviceArray> const& masks,
                                      std::int64_t num_points) {
   if (!masks)
     return nullptr;
@@ -187,25 +184,24 @@ static std::uint64_t* _masks_pointer(std::optional<DeviceArray<Device>> const& m
 }
 
 // Pass 1 of overlap_pairs: count hits, inclusive-scan into offsets[1:], return K.
-template <typename Device>
-std::int64_t overlap_count_and_scan_entry(DeviceArray<Device> points,
+std::int64_t overlap_count_and_scan_entry(DeviceArray points,
                                           double origin_x,
                                           double origin_y,
                                           double cell_size_x,
                                           double cell_size_y,
                                           std::int32_t nx,
                                           std::int32_t ny,
-                                          DeviceArray<Device> grid_offsets,
-                                          DeviceArray<Device> poly_ids,
-                                          DeviceArray<Device> poly_aabbs,
-                                          DeviceArray<Device> part_offsets,
-                                          DeviceArray<Device> ring_offsets,
-                                          DeviceArray<Device> poly_points_xy,
-                                          DeviceArray<Device> out_offsets,
+                                          DeviceArray grid_offsets,
+                                          DeviceArray poly_ids,
+                                          DeviceArray poly_aabbs,
+                                          DeviceArray part_offsets,
+                                          DeviceArray ring_offsets,
+                                          DeviceArray poly_points_xy,
+                                          DeviceArray out_offsets,
                                           int edge_inclusive,
                                           std::uintptr_t stream_handle,
-                                          std::optional<DeviceArray<Device>> out_masks,
-                                          std::optional<DeviceArray<Device>> points_y) {
+                                          std::optional<DeviceArray> out_masks,
+                                          std::optional<DeviceArray> points_y) {
   _validate_query_inputs(points,
                          points_y,
                          origin_x,
@@ -261,28 +257,27 @@ std::int64_t overlap_count_and_scan_entry(DeviceArray<Device> points,
 }
 
 // Pass 2 of overlap_pairs: fill pairs[K, 2].
-template <typename Device>
-void overlap_emit_entry(DeviceArray<Device> points,
+void overlap_emit_entry(DeviceArray points,
                         double origin_x,
                         double origin_y,
                         double cell_size_x,
                         double cell_size_y,
                         std::int32_t nx,
                         std::int32_t ny,
-                        DeviceArray<Device> grid_offsets,
-                        DeviceArray<Device> poly_ids,
-                        DeviceArray<Device> poly_aabbs,
-                        DeviceArray<Device> part_offsets,
-                        DeviceArray<Device> ring_offsets,
-                        DeviceArray<Device> poly_points_xy,
-                        DeviceArray<Device> offsets,
-                        DeviceArray<Device> out_pairs,
+                        DeviceArray grid_offsets,
+                        DeviceArray poly_ids,
+                        DeviceArray poly_aabbs,
+                        DeviceArray part_offsets,
+                        DeviceArray ring_offsets,
+                        DeviceArray poly_points_xy,
+                        DeviceArray offsets,
+                        DeviceArray out_pairs,
                         int edge_inclusive,
                         std::uintptr_t stream_handle,
                         std::int64_t pair_start,
                         std::int64_t point_base,
-                        std::optional<DeviceArray<Device>> masks,
-                        std::optional<DeviceArray<Device>> points_y) {
+                        std::optional<DeviceArray> masks,
+                        std::optional<DeviceArray> points_y) {
   _validate_query_inputs(points,
                          points_y,
                          origin_x,
@@ -355,10 +350,9 @@ void overlap_emit_entry(DeviceArray<Device> points,
     dispatch(static_cast<std::int32_t*>(out_pairs.data()));
 }
 
-template <typename Device>
-void bind_query_device(nb::module_& m) {
+void bind_query_ops(nb::module_& m) {
   m.def("assign_points",
-        &cuspa::assign_points_entry<Device>,
+        &cuspa::assign_points_entry,
         nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("points"),
         nb::arg("origin_x"),
@@ -380,7 +374,7 @@ void bind_query_device(nb::module_& m) {
         nb::arg("points_y").noconvert() = nb::none());
 
   m.def("overlap_count_and_scan",
-        &cuspa::overlap_count_and_scan_entry<Device>,
+        &cuspa::overlap_count_and_scan_entry,
         nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("points"),
         nb::arg("origin_x"),
@@ -407,7 +401,7 @@ void bind_query_device(nb::module_& m) {
         "among each point's first 64 candidates for overlap_emit.");
 
   m.def("overlap_emit",
-        &cuspa::overlap_emit_entry<Device>,
+        &cuspa::overlap_emit_entry,
         nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("points"),
         nb::arg("origin_x"),
@@ -434,11 +428,6 @@ void bind_query_device(nb::module_& m) {
         "using offsets from overlap_count_and_scan. point_base is added to each "
         "point index. masks, filled by the same overlap_count_and_scan call, "
         "spares testing the candidates it covers again.");
-}
-
-void bind_query_ops(nb::module_& m) {
-  bind_query_device<nb::device::cuda>(m);
-  bind_query_device<nb::device::cuda_managed>(m);
 }
 
 }  // namespace cuspa

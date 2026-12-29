@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -648,9 +647,6 @@ def aggregate_to_cells(
         source = replay()
     else:
         source = iter(batches)
-        # An iterable can yield a fresh iterator over the same one-shot cursor.
-        if isinstance(batches, Sequence):
-            replay = partial(iter, batches)
 
     def aggregate(points, ids):
         return _aggregate_one_batch(
@@ -712,20 +708,44 @@ def aggregate_to_cells(
                 )
             return counts
 
+        # A list can hold one-shot pairs. Check its stored items only when a
+        # second pass is needed, without consuming another iterator.
+        if isinstance(batches, (list, tuple)) and all(
+            isinstance(batches[i], (list, tuple)) for i in range(len(batches))
+        ):
+            replay = partial(iter, batches)
+
         def labels(points, ids):
             if isinstance(points, np.ndarray):
                 points = cp.asarray(points, dtype=coords.dtype, order="C")
             cells = assign_points(points, polygons, stream=stream)
             if isinstance(cells, np.ndarray):
-                return cells, np.ascontiguousarray(cp.asnumpy(ids)), None
+                # The producer may reuse its arrays while we retain these ids.
+                genes = (
+                    ids.copy(order="C") if isinstance(ids, np.ndarray) else ids.get()
+                )
+                return cells, genes, None
             # Group writes to the same host CSR rows while the labels are on the GPU.
             order = cells.argsort()
             return cells[order].get(), cp.asarray(ids)[order].get(), None
 
-        def parts(bounded, operation):
-            for points, ids, _ in bounded:
+        def parts(bounded, *, coalesce=False):
+            for points, ids, free in bounded:
+                # Save compact counts for a one-shot source when possible.
+                # A smaller batch cannot shrink the CSR's per-cell offsets.
+                if coalesce and 4 * (num_cells + 1) <= free:
+                    try:
+                        block = aggregate(points, ids)
+                    except (MemoryError, RuntimeError) as error:
+                        if not _oom(error):
+                            raise
+                    else:
+                        del points, ids
+                        yield from _count_records(block)
+                        del block
+                        continue
                 try:
-                    partial = operation(points, ids)
+                    partial = labels(points, ids)
                 except (MemoryError, RuntimeError) as error:
                     if not _oom(error) or len(points) <= 1:
                         raise
@@ -736,12 +756,11 @@ def aggregate_to_cells(
                     continue
                 mid = len(points) // 2
                 yield from parts(
-                    ((points[:mid], ids[:mid], 0), (points[mid:], ids[mid:], 0)),
-                    operation,
+                    ((points[:mid], ids[:mid], 0), (points[mid:], ids[mid:], 0))
                 )
 
         def repeat():
-            return parts(_bounded_pairs(replay(), coords), labels)
+            return parts(_bounded_pairs(replay(), coords))
 
         # Transfer completed reductions before the next GPU batch. The failing
         # operation did not change its inputs; retry only an unfinished batch.
@@ -753,11 +772,7 @@ def aggregate_to_cells(
         def remaining():
             while retained:
                 yield from _count_records(retained.pop())
-            if replay is not None:
-                yield from parts(bounded, labels)
-            else:
-                for block in parts(bounded, aggregate):
-                    yield from _count_records(block)
+            yield from parts(bounded, coalesce=replay is None)
 
         counts = _host_csr(shape, remaining(), repeat if replay else None)
     counts.gene_names = names

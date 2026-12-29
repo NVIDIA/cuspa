@@ -13,13 +13,12 @@ namespace nb = nanobind;
 
 namespace cuspa {
 
-template <typename Device>
-void map_codes_entry(DeviceArray<Device> codes,
-                     DeviceArray<Device> segment_rows,
-                     DeviceArray<Device> segment_luts,
-                     DeviceArray<Device> lut,
-                     DeviceArray<Device> out_ids,
-                     DeviceArray<Device> seen,
+void map_codes_entry(DeviceArray codes,
+                     DeviceArray segment_rows,
+                     DeviceArray segment_luts,
+                     DeviceArray lut,
+                     DeviceArray out_ids,
+                     DeviceArray seen,
                      std::uintptr_t stream_handle) {
   _require_1d(codes, "codes");
   _require_1d(segment_rows, "segment_rows");
@@ -53,11 +52,10 @@ void map_codes_entry(DeviceArray<Device> codes,
                 reinterpret_cast<cudaStream_t>(stream_handle));
 }
 
-template <typename Device>
-void sort_csr_rows_entry(DeviceArray<Device> indptr,
-                         DeviceArray<Device> indices,
-                         DeviceArray<Device> data,
-                         DeviceArray<Device> rank,
+void sort_csr_rows_entry(DeviceArray indptr,
+                         DeviceArray indices,
+                         DeviceArray data,
+                         DeviceArray rank,
                          std::int32_t num_columns,
                          std::uintptr_t stream_handle,
                          std::int64_t group_entries) {
@@ -106,10 +104,9 @@ void sort_csr_rows_entry(DeviceArray<Device> indptr,
     throw std::invalid_argument("indptr must be int32 or int64");
 }
 
-template <typename Device>
-void bind_stage_device(nb::module_& m) {
+void bind_stage_ops(nb::module_& m) {
   m.def("map_codes",
-        &cuspa::map_codes_entry<Device>,
+        &cuspa::map_codes_entry,
         nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("codes"),
         nb::arg("segment_rows"),
@@ -121,7 +118,7 @@ void bind_stage_device(nb::module_& m) {
         "Map per-segment dictionary codes through their lookup tables and flag "
         "the ids that occur. out_ids may alias codes.");
   m.def("sort_csr_rows",
-        &cuspa::sort_csr_rows_entry<Device>,
+        &cuspa::sort_csr_rows_entry,
         nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("indptr"),
         nb::arg("indices"),
@@ -132,11 +129,6 @@ void bind_stage_device(nb::module_& m) {
         nb::arg("group_entries") = CSR_SORT_ENTRIES,
         "Rename CSR columns through rank in place and sort each row by them. "
         "Rows are sorted in groups of at most group_entries entries.");
-}
-
-void bind_stage_ops(nb::module_& m) {
-  bind_stage_device<nb::device::cuda>(m);
-  bind_stage_device<nb::device::cuda_managed>(m);
 }
 
 }  // namespace cuspa
