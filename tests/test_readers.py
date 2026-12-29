@@ -793,11 +793,11 @@ def test_filter_planning_out_of_memory_uses_bounded_reader(files, monkeypatch, s
     read = RowGroups.read
     failures = []
 
-    def limited(self, i, columns=None):
+    def limited(self, i, columns=None, **kwargs):
         if columns is not None and "keep" in columns and i == 1:
             failures.append(i)
             raise pa.ArrowMemoryError("no room for the filter mask")
-        return read(self, i, columns)
+        return read(self, i, columns, **kwargs)
 
     monkeypatch.setattr(RowGroups, "read", limited)
     points = OPEN[source](files("text"))

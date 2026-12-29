@@ -13,6 +13,7 @@ void bind_index_ops(nanobind::module_& m);
 void bind_query_ops(nanobind::module_& m);
 void bind_aggregate_ops(nanobind::module_& m);
 void bind_host_plan(nanobind::module_& m);
+void bind_host_filter(nanobind::module_& m);
 void bind_stage_ops(nanobind::module_& m);
 
 }  // namespace cuspa

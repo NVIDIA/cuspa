@@ -148,9 +148,9 @@ def watch(fault=None, at=0.0, of=None):
 
         return call
 
-    def decode(self, i, columns=None, inner=_points.RowGroups.read):
+    def decode(self, i, columns=None, inner=_points.RowGroups.read, **kwargs):
         """Read a row group of a plan, or fail as ``fault`` says."""
-        table = inner(self, i, columns)
+        table = inner(self, i, columns, **kwargs)
         # A read of ``columns`` is of a filter, while the plan is made.
         fails = fault in ("decode", "rewritten") and columns is None
         if fails and i == int(at * (len(self.rows) - 1)):

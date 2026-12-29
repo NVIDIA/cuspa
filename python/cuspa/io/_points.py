@@ -520,8 +520,8 @@ class RowGroups(NamedTuple):
     gene: bool  # whether a gene column is read
     listed: bool = False  # whether every name of the dictionaries counts as a gene
 
-    def read(self, i, columns=None):
-        """Read row group ``i``: x, y and gene, or ``columns`` of all its rows."""
+    def read(self, i, columns=None, *, filtered=True):
+        """Read group ``i``, leaving its mask to the caller if ``filtered=False``."""
         from pyarrow import dataset, fs
 
         mask = None if columns or self.masks is None else self.masks[i]
@@ -534,7 +534,7 @@ class RowGroups(NamedTuple):
             use_threads=False,
             fragment_scan_options=dataset.ParquetFragmentScanOptions(pre_buffer=ahead),
         )
-        if mask is None:
+        if mask is None or not filtered:
             return table
         if not self.listed:
             return table.filter(mask)
@@ -713,20 +713,24 @@ def _row_masks(plan, keep, tested):
         boolean = pa.types.is_boolean(keep_col.type) and len(keep_col) == plan.rows[i]
         if not boolean or any(column.null_count for column in rest):
             raise _Unsupported("the row filter does not say which rows it keeps")
-        return keep_col.combine_chunks()
+        values = (
+            keep_col.chunk(0) if keep_col.num_chunks == 1 else keep_col.combine_chunks()
+        )
+        # Count on the decoding worker, before the bitmap leaves its cache.
+        n = values.true_count
+        return n, None if n == len(values) else values
 
     with ThreadPoolExecutor(max(1, pa.cpu_count())) as pool:
-        masks = list(pool.map(mask, range(len(plan.rows))))
+        results = list(pool.map(mask, range(len(plan.rows))))
     # A row group from which no row stays is not read, but for the names it lists.
-    kept = [i for i, m in enumerate(masks) if m.true_count]
+    kept = [i for i, (n, _) in enumerate(results) if n]
     if plan.listed:
         if not kept:
             raise _Unsupported("the row filter keeps no row")
-        kept = range(len(masks))
+        kept = range(len(results))
     pieces = [plan.pieces[i] for i in kept]
-    rows = [masks[i].true_count for i in kept]
-    # A mask of billions of rows is large: none where every row stays.
-    masks = [None if masks[i].true_count == len(masks[i]) else masks[i] for i in kept]
+    rows = [results[i][0] for i in kept]
+    masks = [results[i][1] for i in kept]
     return plan._replace(pieces=pieces, rows=rows, masks=masks)
 
 

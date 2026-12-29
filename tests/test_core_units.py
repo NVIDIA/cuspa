@@ -61,6 +61,62 @@ def test_name_table_takes_only_utf8_names():
     assert table.names() == ["A", "", "\U0010ffff"]
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_filter_points(dtype):
+    rng = np.random.default_rng(42)
+    for n in (0, 1, 7, 8, 63, 64, 65, 289):
+        x, y = rng.normal(size=(2, n)).astype(dtype)
+        for keep in (np.ones(n, bool), np.zeros(n, bool), rng.random(n) < 0.8):
+            # Set padding bits and leave guard values around each worker's slice.
+            mask = np.packbits(
+                np.pad(keep, (0, -n % 8), constant_values=True), bitorder="little"
+            )
+            dst = np.full((2, keep.sum() + 2), -8, dtype)
+            _core.filter_points(x, y, mask, *dst[:, 1:-1])
+            np.testing.assert_array_equal(dst[:, 1:-1], np.stack([x[keep], y[keep]]))
+            assert (dst[:, [0, -1]] == -8).all()
+
+
+def test_filter_points_rejects_mismatched_sizes():
+    x = np.arange(65, dtype=np.float32)
+    bits = np.full(9, 255, np.uint8)
+    dst = np.zeros((2, 66), np.float32)
+    with pytest.raises(ValueError, match="too many"):
+        _core.filter_points(x, x, bits, *dst[:, :64])
+    assert (dst[:, 64:] == 0).all()
+    with pytest.raises(ValueError, match="too few"):
+        _core.filter_points(x, x, bits, *dst)
+    with pytest.raises(ValueError, match="lengths"):
+        _core.filter_points(x, x, bits[:-1], *dst)
+
+
+@pytest.mark.parametrize("large_groups", [1, 12])
+def test_staging_sizes_prefetch_to_queued_groups(monkeypatch, large_groups):
+    from cuspa.io._points import RowGroups
+
+    monkeypatch.setattr(pa, "cpu_count", lambda: 8)
+    monkeypatch.setattr(_staging, "_BATCH_ROWS", 8)
+    monkeypatch.setattr(_staging, "_SLOT_BYTES", 128)
+    sizes = [16] * large_groups + [1] * 160
+    plan = RowGroups(
+        [], sizes, None, {"x": None, "y": None}, np.dtype("float32"), False
+    )
+
+    def read(self, i, **kwargs):
+        values = np.full(sizes[i], i, np.float32)
+        return pa.table({"x": values, "y": values})
+
+    monkeypatch.setattr(RowGroups, "read", read)
+    with _staging.Stage(plan, cp) as stage:
+        batches = [x.get() for (x, _), _ in stage.columns()]
+        # A single large group sets the slot size. Only a run of them
+        # calls for the maximum number of slots to keep all workers busy.
+        assert len(stage._events) == (3 if large_groups == 1 else 9)
+    np.testing.assert_array_equal(
+        np.concatenate(batches), np.repeat(np.arange(len(sizes)), sizes)
+    )
+
+
 def test_map_codes():
     # Two dictionaries around an empty segment; null and unknown codes drop out.
     codes = cp.asarray([0, 1, -1, 2, 1, 0, 3], dtype=cp.int32)

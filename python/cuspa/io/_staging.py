@@ -131,15 +131,13 @@ class Stage(contextlib.AbstractContextManager):
         )
         width = self.batch_rows * max(result_bytes, width)
         self.slot_bytes = max(width, least_bytes, _SLOT_BYTES)
-        workers = max(1, pa.cpu_count())
-        # Decode enough batches ahead of the GPU to keep every worker busy.
-        per_batch = max(1, self.batch_rows * len(plan.rows) // max(1, total))
-        self._ahead = min(8, max(2, -(-workers // per_batch)))
+        self._workers = max(1, pa.cpu_count())
+        self._ahead = 2
         self._unmade = self._ahead + _SPARE_SLOTS
         self.free = queue.SimpleQueue()
         self._events = {}
         self._tasks = []
-        self._pool = ThreadPoolExecutor(workers)
+        self._pool = ThreadPoolExecutor(self._workers)
 
     def __exit__(self, kind, error, trace):
         """Stop the workers and wait for the device, before any other read."""
@@ -153,12 +151,14 @@ class Stage(contextlib.AbstractContextManager):
         if str(error).startswith("cudaErrorMemoryAllocation"):
             raise MemoryError(str(error)) from error
 
-    def acquire(self):
+    def acquire(self, *, for_download=False):
         """Take a free slot: a new one at first, then one that is handed back."""
         if not self._unmade or not self.free.empty():
             slot = self.free.get()
-            # A copy from or to the slot may still run.
-            self._events[id(slot)].synchronize()
+            # CPU writers must wait for a previous transfer. A download
+            # already follows it on the same CUDA stream.
+            if not for_download:
+                self._events[id(slot)].synchronize()
             return slot
         self._unmade -= 1
         try:
@@ -174,7 +174,7 @@ class Stage(contextlib.AbstractContextManager):
 
         Returns the host array in the slot, the slot and the event to wait for.
         """
-        slot = self.acquire()
+        slot = self.acquire(for_download=True)
         try:
             block = np.ndarray(device.shape, device.dtype, slot)
             pageable = isinstance(slot, np.ndarray)
@@ -201,10 +201,33 @@ class Stage(contextlib.AbstractContextManager):
 
     def _read(self, index, slot, start, stop):
         """Decode row group ``index`` into rows of a slot, on a worker thread."""
-        table = self._plan.read(index)
+        plan = self._plan
+        mask = None if plan.gene or plan.masks is None else plan.masks[index]
+        table = plan.read(index, filtered=mask is None)
+        cols = self._slot_columns(slot)
+        if mask is not None:
+            if table.num_rows != len(mask):
+                raise ValueError("number of points changed while reading the points")
+            # Compact directly into the slot. Leave sliced or nullable masks
+            # and coordinates that need conversion or concatenation to Arrow.
+            x, y = table["x"], table["y"]
+            if (
+                not mask.offset
+                and not mask.null_count
+                and x.num_chunks == y.num_chunks == 1
+                and not (x.null_count or y.null_count)
+            ):
+                _core.filter_points(
+                    x.chunk(0).to_numpy(),
+                    y.chunk(0).to_numpy(),
+                    np.frombuffer(mask.buffers()[1], np.uint8, (len(mask) + 7) // 8),
+                    cols[0][start:stop],
+                    cols[1][start:stop],
+                )
+                return []
+            table = table.filter(mask)
         if table.num_rows != stop - start:
             raise ValueError("number of points changed while reading the points")
-        cols = self._slot_columns(slot)
         pos = 0
         if self._has_xy:
             for out, name in ((cols[0], "x"), (cols[1], "y")):
@@ -234,8 +257,20 @@ class Stage(contextlib.AbstractContextManager):
         pending = deque()
         filled, parts = 0, []
         while pieces or pending:
+            # Start the GPU before waiting for a free slot or another decode.
+            if pending and filled + pending[0][1] > len(device[0]):
+                yield [column[:filled] for column in device], parts
+                filled, parts = 0, []
             # Keep batches decoding ahead: each fills a slot with whole row groups.
-            while pieces and len(pending) <= self._ahead:
+            while pieces and len(pending) <= 8:
+                # Count the actual groups queued. Several large groups in a
+                # row need more slots to keep the workers busy than small ones.
+                if len(pending) > 2:
+                    if sum(len(tasks) for _, _, tasks in pending) > self._workers:
+                        break
+                    if len(pending) > self._ahead:
+                        self._ahead = len(pending)
+                        self._unmade += 1
                 slot = self.acquire()
                 rows, reads = 0, []
                 while pieces and (not reads or rows + pieces[0][1] <= self.batch_rows):
@@ -259,9 +294,6 @@ class Stage(contextlib.AbstractContextManager):
                 if not rows:
                     self.free.put(slot)
                     continue
-            if filled + rows > len(device[0]):
-                yield [column[:filled] for column in device], parts
-                filled, parts = 0, []
             hosts = self._slot_columns(slot)
             for column, host in zip(device, hosts, strict=True):
                 column[filled : filled + rows].set(host[:rows], stream=self.stream)

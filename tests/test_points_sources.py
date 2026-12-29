@@ -61,6 +61,32 @@ def test_partitions_hold_the_rows_that_compute_gives(tmp_path, source, step):
     _assert_transcripts(transcripts_from_spatialdata({"t": frame}, "t"), expected)
 
 
+def test_staged_filter_handles_nullable_groups_alongside_dense_ones(
+    tmp_path, monkeypatch
+):
+    # Each group has a different reason to take or bypass the direct copy.
+    table = pa.table(
+        {
+            "x": [5.0, 25.0, 5.0, 5.0, 25.0, 5.0, None, 25.0, 5.0],
+            "y": [5.0, 25.0, 5.0] * 3,
+            "keep": [True, True, False, None, True, False, True, False, True],
+        }
+    )
+    pq.write_table(table, tmp_path / "points.parquet", row_group_size=3)
+    points = ds.dataset(tmp_path, format="parquet").filter(ds.field("keep"))
+    calls = []
+    compact = _core.filter_points
+
+    def copy(x, y, mask, out_x, out_y):
+        compact(x, y, mask, out_x, out_y)
+        calls.append(len(out_x))
+
+    monkeypatch.setattr(_core, "filter_points", copy)
+    labels = cs.tl.assign_points(points, _polygons())
+    np.testing.assert_array_equal(labels, [0, 1, 1, -1, 0])
+    assert calls == [2]
+
+
 def test_empty_gene_column_name_is_preserved_in_dask_partitions():
     frame = pd.DataFrame(
         {"x": [1.0, 2.0, 3.0], "y": [4.0, 5.0, 6.0], "": ["B", None, "A"]}

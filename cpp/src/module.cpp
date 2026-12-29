@@ -46,6 +46,7 @@ NB_MODULE(_core, m) {
   cuspa::bind_query_ops(m);
   cuspa::bind_aggregate_ops(m);
   cuspa::bind_host_plan(m);
+  cuspa::bind_host_filter(m);
   cuspa::bind_stage_ops(m);
   m.def("synchronize_stream",
         &cuspa::synchronize_stream,
