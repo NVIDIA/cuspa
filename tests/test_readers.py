@@ -400,6 +400,8 @@ def also(points, polys):
     with pytest.raises(ValueError):  # an array of one row more is refused
         labels(points, polys, out=np.empty(len(out) + 1, np.int32))
     edge = labels(points, polys, **on), cs.tl.overlap_pairs(points, polys, **on)
+    both = cs.tl.overlap_pairs(points, polys, return_labels=True, **on)
+    same(both, edge[::-1], "overlap_pairs with labels")
     return *edge, labels(points, polys, out=out), out
 
 

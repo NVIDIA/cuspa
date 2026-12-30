@@ -21,6 +21,10 @@ Device results have two `int32` columns. Host inputs return a NumPy array with
 two `int64` columns. CuPy inputs use the same host result above `2**31 - 1`
 input points or when GPU memory runs short.
 
+To get both results in one query, use
+`pairs, cell_ids = cs.tl.overlap_pairs(points_xy, polygons, return_labels=True)`.
+The labels follow the same first-match rule as `assign_points`.
+
 ## Transcript aggregation
 
 `aggregate_to_cells` consumes an iterable of `(points_xy, gene_ids)` NumPy or CuPy

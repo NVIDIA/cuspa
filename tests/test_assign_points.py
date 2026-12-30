@@ -213,6 +213,11 @@ def test_torch_cuda_arrays_are_supported_directly():
     points = torch.tensor([[0, 0], [2, 2]], dtype=torch.float32, device="cuda")
 
     assert cs.tl.assign_points(points, polys).cpu().tolist() == [0, -1]
+    pairs, labels = cs.tl.overlap_pairs(points, polys, return_labels=True)
+    assert pairs.cpu().tolist() == [[0, 0]]
+    assert labels.cpu().tolist() == [0, -1]
+    with pytest.raises(OverflowError, match="input points"):
+        cs.tl.overlap_pairs(points[:1].expand(2**31, 2), polys, return_labels=True)
 
 
 def test_rmm_managed_cupy_allocator():

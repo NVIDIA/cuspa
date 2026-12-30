@@ -221,12 +221,8 @@ def _assignment_batches(
         yield output[:n]
 
 
-def _staged(plan, polygons, predicate, stream, out=None):
-    """Label Parquet row groups, or find their pairs if ``out`` is None.
-
-    Worker threads decode the row groups ahead of the GPU and copy finished
-    labels into ``out``, or the pairs into a growing host result.
-    """
+def _staged(plan, polygons, predicate, stream, out, *, overlap=False):
+    """Read Parquet row groups once for labels in ``out``, pairs, or both."""
     import cupy as cp
 
     edge_flag = _predicate_flag(predicate)
@@ -234,20 +230,20 @@ def _staged(plan, polygons, predicate, stream, out=None):
     coords = polygons.points_xy
     queue = cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null
     # A slot carries the labels of a batch back, or a page of its pairs.
-    width = 4 if out is not None else 16
+    width = 16 if overlap else 4
     with coords.device, queue, _staging.Stage(plan, cp, result_bytes=width) as stage:
         grid = _grid_args(polygons, stream)
-        # Labels, or the hits that counting the pairs has found already.
-        work = cp.empty(stage.batch_rows, cp.int32 if out is not None else cp.int64)
-        pairs = _staging.HostPairs(stage, sum(plan.rows)) if out is None else None
+        masks = cp.empty(stage.batch_rows, cp.int64) if overlap else None
+        labels = cp.empty(stage.batch_rows, cp.int32) if out is not None else None
+        pairs = _staging.HostPairs(stage, sum(plan.rows)) if overlap else None
         try:
             limit = stage.slot_bytes // 16
             start = 0
             for (x, y), _ in stage.columns():
                 n = len(x)
-                if out is not None:
-                    _core.assign_points(x, *grid, work[:n], edge_flag, stream, y)
-                    stage.download(work[:n], out[start : start + n])
+                batch = labels[:n] if labels is not None else None
+                if pairs is None:
+                    _core.assign_points(x, *grid, batch, edge_flag, stream, y)
                 else:
                     pages = _overlap_pages(
                         (x, y),
@@ -256,16 +252,22 @@ def _staged(plan, polygons, predicate, stream, out=None):
                         stream,
                         limit,
                         at=start,
-                        masks=work[:n],
+                        masks=masks[:n],
+                        labels=batch,
                     )
                     for page in pages:
                         if len(page):
                             pairs.append(page)
                         # The next page takes the memory of this one.
                         del page
+                if batch is not None:
+                    stage.download(batch, out[start : start + n])
                 start += n
             stage.wait()
-            return pairs.finish() if out is None else out
+            if pairs is None:
+                return out
+            result = pairs.finish()
+            return (result, out) if out is not None else result
         finally:
             if pairs is not None:
                 pairs.close()
@@ -397,6 +399,7 @@ def overlap_pairs(
     polygons: Polygons,
     *,
     predicate: Predicate = "contains",
+    return_labels: bool = False,
     stream: int = 0,
 ) -> Any:
     """Return all matching ``(point_idx, polygon_idx)`` pairs.
@@ -414,29 +417,42 @@ def overlap_pairs(
         first call and reused.
     predicate
         ``"contains"`` (default) or ``"intersects"`` (edge-inclusive).
+    return_labels
+        Also record the first match per point while counting overlaps.
     stream
         CUDA stream handle.
 
     Returns
     -------
-    array
+    array or tuple of arrays
         All ``(point_idx, polygon_idx)`` pairs, ordered by input point and then
         by the polygon's position in the grid cell list. Host inputs return an
         ``int64`` NumPy array. Device inputs return an ``int32`` device tensor.
         CuPy inputs use the host result when there are more than ``2**31 - 1``
         input points or GPU memory is insufficient for the operation.
+        With ``return_labels=True``, returns ``(pairs, labels)`` on the same
+        device or host. The ``int32`` labels match :func:`assign_points`,
+        including ``-1`` for points without a match.
 
     Notes
     -----
     Points in Parquet files are read as for :func:`assign_points`.
     """
     module = _array_mod(points)
-    if module == "torch" or (module == "cupy" and len(_as_2d_xy(points)) <= 2**31 - 1):
+    n = len(_as_2d_xy(points)) if module in ("cupy", "torch") else None
+    if n is not None and n <= 2**31 - 1:
         try:
-            return next(_overlap_pages(points, polygons, predicate, stream, None))
+            labels = _empty_int32_like(points, (n,)) if return_labels else None
+            pairs = next(
+                _overlap_pages(points, polygons, predicate, stream, None, labels=labels)
+            )
+            return (pairs, labels) if return_labels else pairs
         except (RuntimeError, MemoryError) as exc:
             if module != "cupy" or not _oom(exc):
                 raise
+            labels = None  # Release the full device buffer before retrying in batches.
+    elif module == "torch":
+        raise OverflowError("overlap_pairs supports at most 2^31-1 input points")
     elif _is_non_cupy_device(points):
         raise TypeError(
             f"points must be a CuPy, CUDA PyTorch, or host point source; got {type(points)!r}"
@@ -444,14 +460,22 @@ def overlap_pairs(
     plan = _staged_plan(points, polygons)
     if plan is not None:
         try:
-            return _staged(plan, polygons, predicate, stream)
+            labels = np.empty(sum(plan.rows), np.int32) if return_labels else None
+            return _staged(plan, polygons, predicate, stream, labels, overlap=True)
         except (MemoryError, _staging.Unreadable):
             pass  # The bounded batches below take little memory and any file.
-    batches = _overlap_batches(points, polygons, predicate=predicate, stream=stream)
-    return _collect_host(batches, np.int64, (2,))
+    # A one-shot source may have an unknown number of points, including misses.
+    labels = bytearray() if return_labels else None
+    batches = _overlap_batches(
+        points, polygons, predicate=predicate, stream=stream, labels=labels
+    )
+    pairs = _collect_host(batches, np.int64, (2,))
+    return (pairs, np.frombuffer(labels, np.int32)) if return_labels else pairs
 
 
-def _overlap_pages(points, polygons, predicate, stream, max_pairs, *, at=0, masks=None):
+def _overlap_pages(
+    points, polygons, predicate, stream, max_pairs, *, at=0, masks=None, labels=None
+):
     _require_stream(stream)
     y = None
     if isinstance(points, tuple):
@@ -474,7 +498,9 @@ def _overlap_pages(points, polygons, predicate, stream, max_pairs, *, at=0, mask
     offsets = _empty_like(points, n + 1, "int64")
     args = points, *grid, offsets
     # The hits recorded in masks while counting are not tested again.
-    count = int(_core.overlap_count_and_scan(*args, edge_flag, stream, masks, y))
+    count = int(
+        _core.overlap_count_and_scan(*args, edge_flag, stream, masks, y, labels)
+    )
     if count == 0:
         if masks is None:
             yield _empty_int32_like(points, (0, 2))
@@ -509,6 +535,7 @@ def _overlap_batches(
     *,
     predicate: Predicate = "contains",
     stream: int = 0,
+    labels: bytearray | None = None,
 ) -> Iterator[np.ndarray]:
     """Yield NumPy int64 (global point index, polygon index) pairs in input order.
 
@@ -552,14 +579,18 @@ def _overlap_batches(
         start = 0
         while start < len(block):
             n = min(size, len(block) - start)
+            batch = None
             try:
                 with device, queue:
+                    if labels is not None:
+                        batch = cp.empty(n, cp.int32)
                     pages = _overlap_pages(
                         cp.asarray(block[start : start + n]),
                         polygons,
                         predicate,
                         stream,
                         budget // 32,
+                        labels=batch,
                     )
                     page = next(pages)
             except (MemoryError, RuntimeError) as exc:
@@ -567,6 +598,10 @@ def _overlap_batches(
                     raise
                 size, fitted = n // 2, 0
                 continue
+            if labels is not None:
+                # Count succeeded. Append once, even for an empty or multi-page result.
+                with device, queue:
+                    labels.extend(memoryview(batch.get()).cast("B"))
             fitted += 1
             if fitted == _GROW_AFTER:
                 size, fitted = min(rows, 2 * size), 0

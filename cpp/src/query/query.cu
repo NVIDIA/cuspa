@@ -103,6 +103,14 @@ static decltype(auto) _dispatch_points(DeviceArray const& points,
   return poly_points_xy.dtype() == nb::dtype<float>() ? run(float{}) : run(double{});
 }
 
+static std::int32_t* _labels_pointer(DeviceArray const& labels, std::int64_t num_points) {
+  _require_1d(labels, "out_cell_id");
+  _require_int32(labels, "out_cell_id");
+  if (static_cast<std::int64_t>(labels.shape(0)) != num_points)
+    throw std::invalid_argument("out_cell_id size must equal number of points");
+  return static_cast<std::int32_t*>(labels.data());
+}
+
 void assign_points_entry(DeviceArray points,
                          double origin_x,
                          double origin_y,
@@ -134,19 +142,14 @@ void assign_points_entry(DeviceArray points,
                          part_offsets,
                          ring_offsets,
                          poly_points_xy);
-  _require_1d(out_cell_id, "out_cell_id");
-  _require_int32(out_cell_id, "out_cell_id");
-
   auto const N = static_cast<std::int64_t>(points.shape(0));
-  if (static_cast<std::int64_t>(out_cell_id.shape(0)) != N)
-    throw std::invalid_argument("out_cell_id size must equal number of points");
 
   auto const stream = reinterpret_cast<cudaStream_t>(stream_handle);
   auto const offs_p = static_cast<std::int32_t const*>(grid_offsets.data());
   auto const poly_p = static_cast<std::int32_t const*>(poly_ids.data());
   auto const part_p = static_cast<std::int32_t const*>(part_offsets.data());
   auto const ring_p = static_cast<std::int32_t const*>(ring_offsets.data());
-  auto const out_p  = static_cast<std::int32_t*>(out_cell_id.data());
+  auto const out_p  = _labels_pointer(out_cell_id, N);
 
   _dispatch_points(points, points_y, poly_points_xy, [&](auto tag, auto pts) {
     using T = decltype(tag);
@@ -201,7 +204,8 @@ std::int64_t overlap_count_and_scan_entry(DeviceArray points,
                                           int edge_inclusive,
                                           std::uintptr_t stream_handle,
                                           std::optional<DeviceArray> out_masks,
-                                          std::optional<DeviceArray> points_y) {
+                                          std::optional<DeviceArray> points_y,
+                                          std::optional<DeviceArray> out_cell_id) {
   _validate_query_inputs(points,
                          points_y,
                          origin_x,
@@ -225,6 +229,7 @@ std::int64_t overlap_count_and_scan_entry(DeviceArray points,
   if (static_cast<std::int64_t>(out_offsets.shape(0)) != N + 1)
     throw std::invalid_argument("out_offsets size must be num_points + 1");
   auto* const mask_p = _masks_pointer(out_masks, N);
+  auto* const labels = out_cell_id ? _labels_pointer(*out_cell_id, N) : nullptr;
 
   auto const stream = reinterpret_cast<cudaStream_t>(stream_handle);
   auto const offs_p = static_cast<std::int32_t const*>(grid_offsets.data());
@@ -252,6 +257,7 @@ std::int64_t overlap_count_and_scan_entry(DeviceArray points,
                                          edge_inclusive,
                                          oo_p,
                                          mask_p,
+                                         labels,
                                          stream);
   });
 }
@@ -393,12 +399,14 @@ void bind_query_ops(nb::module_& m) {
         nb::arg("edge_inclusive") = 0,
         nb::arg("stream")         = std::uintptr_t{0},
         // A converted copy would take the masks and be dropped.
-        nb::arg("out_masks").noconvert() = nb::none(),
-        nb::arg("points_y").noconvert()  = nb::none(),
+        nb::arg("out_masks").noconvert()   = nb::none(),
+        nb::arg("points_y").noconvert()    = nb::none(),
+        nb::arg("out_cell_id").noconvert() = nb::none(),
         "Pass 1 of many-to-many overlap_pairs: count hits per point + "
         "exclusive scan into out_offsets. Returns K = total number of "
         "(point, polygon) hits. out_masks, int64 per point, receives the hits "
-        "among each point's first 64 candidates for overlap_emit.");
+        "among each point's first 64 candidates for overlap_emit. out_cell_id "
+        "receives the first match per point or -1, as in assign_points.");
 
   m.def("overlap_emit",
         &cuspa::overlap_emit_entry,

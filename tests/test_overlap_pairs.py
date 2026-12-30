@@ -53,6 +53,28 @@ def test_overlap_pairs_overlapping_polygons_multi_assign():
     assert sorted(map(tuple, pairs.tolist())) == [(0, 0), (0, 1), (1, 0)]
 
 
+@pytest.mark.parametrize("predicate", ["contains", "intersects"])
+@pytest.mark.parametrize("dtype", [cp.float32, cp.float64])
+def test_overlap_labels_match_first_hit(predicate, dtype):
+    # The first point's first match is beyond the 64 cached candidates.
+    polys = _polys_from_squares(
+        [_square(0, 0, 1, dtype)] * 64 + [_square(5, 0, 1, dtype)] * 2
+    )
+    polys.ensure_index(nx=1, ny=1)
+    points = cp.asarray([[5, 0], [1, 0], [2, 0], [99, 0]], dtype=dtype)
+    for xy in (points, points[2:], points[:0]):
+        pairs, labels = cs.tl.overlap_pairs(
+            xy.ravel(), polys, predicate=predicate, return_labels=True
+        )
+        assert labels.dtype == cp.int32
+        cp.testing.assert_array_equal(
+            labels, cs.tl.assign_points(xy, polys, predicate=predicate)
+        )
+        cp.testing.assert_array_equal(
+            pairs, cs.tl.overlap_pairs(xy, polys, predicate=predicate)
+        )
+
+
 def test_overlap_pairs_empty_when_no_hits():
     polys = _polys_from_squares([_square(0, 0, 0.1)])
     points = cp.asarray([[100.0, 100.0], [200.0, 200.0]], dtype=cp.float32)
@@ -183,11 +205,13 @@ def test_overlap_batches_dense_points_and_keeps_global_ids(monkeypatch, device_p
     monkeypatch.setattr(_assign, "_empty_int32_like", limited)
     stream = cp.cuda.Stream(non_blocking=True)
     source = points if device_points else iter([points[:2].get(), points[2:].get()])
-    result = cs.tl.overlap_pairs(
-        source, polys, predicate="intersects", stream=stream.ptr
+    result, labels = cs.tl.overlap_pairs(
+        source, polys, predicate="intersects", stream=stream.ptr, return_labels=True
     )
     assert isinstance(result, np.ndarray) and result.dtype == np.int64
     np.testing.assert_array_equal(result, expected)
+    assert isinstance(labels, np.ndarray) and labels.dtype == np.int32
+    np.testing.assert_array_equal(labels, [0, -1, 0, 0])
 
 
 def test_overlap_pages_masks_zero_and_single_match(monkeypatch):

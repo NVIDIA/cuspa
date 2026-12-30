@@ -118,7 +118,8 @@ __global__ void overlap_count_kernel(PointAccessor points,
                                      T const* poly_xy,
                                      int edge_inclusive,
                                      std::int64_t* out_counts,
-                                     std::uint64_t* out_masks /* [N] or null */) {
+                                     std::uint64_t* out_masks /* [N] or null */,
+                                     std::int32_t* out_labels /* [N] or null */) {
   auto const tid = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (tid >= num_points)
     return;
@@ -133,6 +134,8 @@ __global__ void overlap_count_kernel(PointAccessor points,
     out_counts[tid] = 0;
     if (out_masks)
       out_masks[tid] = 0;
+    if (out_labels)
+      out_labels[tid] = -1;
     return;
   }
   int const gx = static_cast<int>(grid_x);
@@ -143,6 +146,7 @@ __global__ void overlap_count_kernel(PointAccessor points,
   std::int32_t const end      = grid_offsets[cell_idx + 1];
 
   std::int32_t n_hits = 0;
+  std::int32_t first  = -1;
   std::uint64_t mask  = 0;
   for (std::int32_t i = beg; i < end; ++i) {
     std::int64_t const p = poly_ids[i];
@@ -152,6 +156,8 @@ __global__ void overlap_count_kernel(PointAccessor points,
     std::int32_t const rb = part_offsets[p];
     std::int32_t const re = part_offsets[p + 1];
     if (is_point_in_polygon<T>(px, py, ring_offsets, rb, re - rb, poly_xy, edge_inclusive)) {
+      if (n_hits == 0)
+        first = p;
       ++n_hits;
       if (i - beg < MASK_CANDIDATES)
         mask |= std::uint64_t{1} << (i - beg);
@@ -160,6 +166,8 @@ __global__ void overlap_count_kernel(PointAccessor points,
   out_counts[tid] = n_hits;
   if (out_masks)
     out_masks[tid] = mask;
+  if (out_labels)
+    out_labels[tid] = first;
 }
 
 // `P` is the pair type: int32, or int64 with `point_base` added to each point
@@ -302,6 +310,7 @@ std::int64_t run_overlap_count_and_scan(PointAccessor points,
                                         int edge_inclusive,
                                         std::int64_t* out_offsets /* [N+1] */,
                                         std::uint64_t* out_masks /* [N] or null */,
+                                        std::int32_t* out_labels /* [N] or null */,
                                         cudaStream_t stream) {
   CS_CHECK(cudaMemsetAsync(out_offsets, 0, sizeof(std::int64_t), stream));
   if (num_points == 0) {
@@ -326,7 +335,8 @@ std::int64_t run_overlap_count_and_scan(PointAccessor points,
                                                                            poly_xy,
                                                                            edge_inclusive,
                                                                            out_offsets + 1,
-                                                                           out_masks);
+                                                                           out_masks,
+                                                                           out_labels);
   CS_CHECK(cudaGetLastError());
 
   std::size_t scan_bytes = 0;

@@ -429,9 +429,6 @@ class HostPairs:
             self._map.resize(size)
         except OSError as error:
             raise MemoryError("insufficient host memory for the pairs") from error
-        # A hint: a system without transparent huge pages rejects it.
-        with contextlib.suppress(OSError, AttributeError):
-            self._map.madvise(mmap.MADV_HUGEPAGE)
 
     def append(self, page):
         """Download ``page``, a device ``int64[k, 2]``, and queue it for the result."""
