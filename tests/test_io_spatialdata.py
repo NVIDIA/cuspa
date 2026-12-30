@@ -13,10 +13,13 @@ import dask.dataframe as dd
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.dataset as ds
 from shapely.geometry import Polygon
 
 import cuspa as cs
-from cuspa.io._points import host_points
+from cuspa.io._points import _parquet_source, _row_groups, host_points
+from cuspa.io._spatialdata import _transcript_source
 
 
 def _square_geom(cx: float, cy: float, r: float) -> Polygon:
@@ -77,54 +80,51 @@ def test_live_parquet_coordinates_follow_frame_order_and_edits(tmp_path):
 
 
 def test_pointsmodel_parquet_aliases_and_row_groups(tmp_path):
-    from cuspa.io._points import _parquet_source, _row_groups
-
     path = tmp_path / "transcripts.parquet"
+    axes = {"x": "x_location", "y": "y_location"}
+    genes = ["b", None, "c", "b", "a", "b", "c"]
+    y = np.arange(len(genes), dtype=np.float32)
     data = pd.DataFrame(
         {
-            "y_location": np.arange(7, dtype=np.float32),
-            "x_location": np.arange(7, dtype=np.float32)[::-1],
-            "gene": pd.array(["b", None, "c", "b", "a", "b", "c"], dtype="string"),
-            "qv": np.arange(7),
-            "is_gene": [True] * 7,
+            "y_location": y,
+            "x_location": y[::-1],
+            "gene": pd.array(genes, dtype="string"),
         }
     )
     data.to_parquet(path, row_group_size=2)
     raw = dd.read_parquet(path, split_row_groups=2)
-    points = sd.models.PointsModel.parse(
-        raw, coordinates={"x": "x_location", "y": "y_location"}, sort=False
-    )
+    points = sd.models.PointsModel.parse(raw, coordinates=axes, sort=False)
     src = _parquet_source(points, dictionary="gene")
-    assert src is not None
-    assert src.aliases == {"x": "x_location", "y": "y_location"}
+    assert src.aliases == axes
     plan = _row_groups(points, "gene")
-    assert plan is not None
     for _ in range(2):
-        tables = [plan.read(i) for i in range(len(plan.pieces))]
-        xy = np.concatenate([np.column_stack((t["x"], t["y"])) for t in tables], axis=0)
-        genes = [g for t in tables for g in t["gene"].to_pylist()]
-        np.testing.assert_array_equal(xy, data[["x_location", "y_location"]])
-        assert genes == ["b", None, "c", "b", "a", "b", "c"]
-    assert _parquet_source(points.assign(x=points.x + 1), dictionary="gene") is None
-    assert _row_groups(points.assign(x=points.x + 1), "gene") is None
-    assert (
-        _parquet_source(points.assign(gene=raw.gene.str.upper()), dictionary="gene")
-        is None
-    )
-    assert _row_groups(points.assign(gene=raw.gene.str.upper()), "gene") is None
-    coords = sd.models.PointsModel.parse(
-        dd.read_parquet(path, columns=["x_location", "y_location"]),
-        coordinates={"x": "x_location", "y": "y_location"},
-        sort=False,
-    )
+        rows = pa.concat_tables([plan.read(i) for i in range(len(plan.pieces))])
+        np.testing.assert_array_equal(rows["x"], y[::-1])
+        np.testing.assert_array_equal(rows["y"], y)
+        assert rows["gene"].to_pylist() == genes
+
+    for edit in ({"x": points.x + 1}, {"gene": raw.gene.str.upper()}):
+        edited = points.assign(**edit)
+        assert _parquet_source(edited, dictionary="gene") is None
+        assert _row_groups(edited, "gene") is None
+    xy = dd.read_parquet(path, columns=list(axes.values()))
+    coords = sd.models.PointsModel.parse(xy, coordinates=axes, sort=False)
     assert _parquet_source(coords) is not None
     assert _row_groups(coords) is not None
 
 
+def _check_transcript_batches(points, expected):
+    genes = expected.gene.astype("category").cat
+    batches, names = _transcript_source(points, "gene", np.float64)
+    assert names == list(genes.categories)
+    for _ in range(2):  # The source must be replayable.
+        xy, ids = zip(*batches(), strict=True)
+        np.testing.assert_array_equal(np.concatenate(ids), genes.codes)
+        np.testing.assert_array_equal(np.concatenate(xy), expected[["x", "y"]])
+
+
 @pytest.mark.parametrize("all_missing", [False, True])
 def test_live_parquet_transcripts_preserve_gene_codes_and_edits(tmp_path, all_missing):
-    from cuspa.io._spatialdata import _transcript_source
-
     for i, genes in [(1, ["z", None]), (2, ["a", "z"]), (10, ["b", "a"])]:
         frame = pd.DataFrame({"x": [float(i), -2.0], "y": [0.0, 1.0]})
         frame["gene"] = pd.array([None, None] if all_missing else genes, dtype="string")
@@ -132,22 +132,10 @@ def test_live_parquet_transcripts_preserve_gene_codes_and_edits(tmp_path, all_mi
     points = dd.read_parquet(tmp_path)
     edited = points[points.x > 0].assign(gene=lambda df: df.gene.fillna("missing"))
     for source in (points, edited):
-        expected = source.compute()
-        genes = expected.gene.astype("category")
-        batches, names = _transcript_source(source, "gene", np.float64)
-        assert names == list(genes.cat.categories)
-        for _ in range(2):
-            xy, ids = zip(*batches(), strict=True)
-            np.testing.assert_array_equal(np.concatenate(ids), genes.cat.codes)
-            np.testing.assert_array_equal(np.concatenate(xy), expected[["x", "y"]])
+        _check_transcript_batches(source, source.compute())
 
 
 def test_arrow_vocabulary_contains_only_observed_values():
-    import pyarrow as pa
-    import pyarrow.dataset as ds
-
-    from cuspa.io._spatialdata import _transcript_source
-
     # The same dictionary gains an observed gene only in a later batch.
     dictionary = pa.array(["b", "a", "unused"])
     indices = [[0] * 128 + [None], [1, 0], [1]]
@@ -181,8 +169,6 @@ def test_from_spatialdata_polygons_roundtrip():
 
 @pytest.mark.parametrize("categorical", [False, True])
 def test_transcript_partitions_share_eager_gene_codes(categorical):
-    from cuspa.io._spatialdata import _transcript_source
-
     genes = pd.Series(["z", None, "a"], dtype="string")
     if categorical:
         genes = genes.astype(pd.CategoricalDtype(["z", "unused", "a"]))
@@ -190,12 +176,7 @@ def test_transcript_partitions_share_eager_gene_codes(categorical):
     points = dd.from_pandas(frame, npartitions=3)
     if categorical:
         points = points.assign(gene=points.gene.cat.as_unknown())
-    blocks, names = _transcript_source(points, "gene", np.float64)
-    xy, ids = zip(*blocks(), strict=True)
-    expected = genes.astype("category")
-    assert names == list(expected.cat.categories)
-    np.testing.assert_array_equal(np.concatenate(ids), expected.cat.codes)
-    np.testing.assert_array_equal(np.concatenate(xy), frame[["x", "y"]])
+    _check_transcript_batches(points, frame)
 
 
 def test_transcripts_from_spatialdata_categorical_gene_ids():

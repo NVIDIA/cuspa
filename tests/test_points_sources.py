@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 
 cp = pytest.importorskip("cupy")
@@ -15,19 +17,19 @@ import numpy as np
 import pandas as pd
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
-from _readers import _assert_counts, _labels, _polygons, _table
+from _readers import (
+    _assert_counts,
+    _assert_queries,
+    _assert_transcripts,
+    _labels,
+    _load,
+    _polygons,
+    _table,
+)
 
 import cuspa as cs
 from cuspa import _core
-from cuspa.io._spatialdata import transcripts_from_spatialdata
 from cuspa.tl import _assign
-
-
-def _assert_transcripts(tx, expected):
-    """Compare loaded transcripts with the rows of a pandas frame."""
-    np.testing.assert_array_equal(tx.xy.get(), expected[["x", "y"]])
-    named = [tx.gene_names[i] if i >= 0 else None for i in tx.gene_ids.get()]
-    assert named == [None if pd.isna(g) else g for g in expected["feature_name"]]
 
 
 @pytest.mark.parametrize(
@@ -53,12 +55,8 @@ def test_partitions_hold_the_rows_that_compute_gives(tmp_path, source, step):
         frame = dd.read_parquet(tmp_path, **options)
     frame = step(frame)
     expected = frame.compute()
-    polygons = _polygons()
-    labels = cs.tl.assign_points(frame, polygons)
-    np.testing.assert_array_equal(labels, _labels(expected))
-    pairs = cs.tl.overlap_pairs(frame, polygons)
-    np.testing.assert_array_equal(pairs[:, 0], np.flatnonzero(labels >= 0))
-    _assert_transcripts(transcripts_from_spatialdata({"t": frame}, "t"), expected)
+    _assert_queries(frame, expected)
+    _assert_transcripts(_load(frame), expected)
 
 
 def test_staged_filter_handles_nullable_groups_alongside_dense_ones(
@@ -74,17 +72,12 @@ def test_staged_filter_handles_nullable_groups_alongside_dense_ones(
     )
     pq.write_table(table, tmp_path / "points.parquet", row_group_size=3)
     points = ds.dataset(tmp_path, format="parquet").filter(ds.field("keep"))
-    calls = []
-    compact = _core.filter_points
-
-    def copy(x, y, mask, out_x, out_y):
-        compact(x, y, mask, out_x, out_y)
-        calls.append(len(out_x))
-
-    monkeypatch.setattr(_core, "filter_points", copy)
+    compact = Mock(wraps=_core.filter_points)
+    monkeypatch.setattr(_core, "filter_points", compact)
     labels = cs.tl.assign_points(points, _polygons())
     np.testing.assert_array_equal(labels, [0, 1, 1, -1, 0])
-    assert calls == [2]
+    compact.assert_called_once()
+    assert len(compact.call_args.args[3]) == 2
 
 
 def test_empty_gene_column_name_is_preserved_in_dask_partitions():
@@ -92,7 +85,7 @@ def test_empty_gene_column_name_is_preserved_in_dask_partitions():
         {"x": [1.0, 2.0, 3.0], "y": [4.0, 5.0, 6.0], "": ["B", None, "A"]}
     )
     points = dd.from_pandas(frame, npartitions=2)
-    tx = transcripts_from_spatialdata({"p": points}, "p", gene_column="")
+    tx = _load(points, gene_column="")
     assert tx.gene_names == ["A", "B"]
     np.testing.assert_array_equal(tx.gene_ids.get(), [1, -1, 0])
     np.testing.assert_array_equal(tx.xy.get(), frame[["x", "y"]])
@@ -126,19 +119,14 @@ def test_arrow_string_view_genes(encoded):
     np.testing.assert_array_equal(counts.data, [1, 2, 1])
 
 
-def _files_of_genes(directory):
-    paths = []
-    for i, genes in enumerate((["a", "b"], ["b", "c", "d"], ["e", "a"])):
-        part = _table(20 + i, genes).astype({"feature_name": "category"})
-        paths.append(directory / f"{i}.parquet")
-        part.to_parquet(paths[-1])
-    return paths
-
-
 @pytest.mark.parametrize("how", ["from_map", "map_partitions", "categorize"])
 def test_every_partition_names_its_genes(tmp_path, how):
-    paths = _files_of_genes(tmp_path)
     if how == "from_map":
+        paths = []
+        for i, genes in enumerate((["a", "b"], ["b", "c", "d"], ["e", "a"])):
+            part = _table(20 + i, genes).astype({"feature_name": "category"})
+            paths.append(tmp_path / f"{i}.parquet")
+            part.to_parquet(paths[-1])
         frame = dd.from_map(pd.read_parquet, paths)
     else:
         text = _table(60, ("a", "b", "c", "d", "e"))
@@ -150,8 +138,7 @@ def test_every_partition_names_its_genes(tmp_path, how):
                 lambda part: part.astype({"feature_name": "category"})
             )
     expected = frame.compute()
-    _assert_transcripts(transcripts_from_spatialdata({"t": frame}, "t"), expected)
-
+    _assert_transcripts(_load(frame), expected)
     _assert_counts(frame, expected)
 
 
@@ -199,7 +186,7 @@ def test_filtered_points_whose_column_name_holds_another(tmp_path):
         part.to_parquet(tmp_path / f"part.{i:02}.parquet")
     points = dd.read_parquet(tmp_path)
     good = points[points.qv >= 20]
-    _assert_transcripts(transcripts_from_spatialdata({"t": good}, "t"), good.compute())
+    _assert_transcripts(_load(good), good.compute())
 
 
 @pytest.mark.parametrize("kind", [pd.Index, np.array], ids=["index", "array"])
@@ -229,7 +216,7 @@ def test_a_frame_is_computed_once():
     frame = dd.from_pandas(table, npartitions=4)
     frame = frame.map_partitions(count, meta=frame._meta)
     calls.clear()
-    tx = transcripts_from_spatialdata({"t": frame}, "t")
+    tx = _load(frame)
     assert len(calls) == 4
     assert len(tx.xy) == len(tx.gene_ids) == 200
     assert int(tx.gene_ids.min()) >= 0
@@ -247,7 +234,7 @@ def test_a_filter_on_a_delta_encoded_gene_column(tmp_path):
     points = dd.read_parquet(path)
     kept = points[points.feature_name != "a"]
     expected = kept.compute()
-    _assert_transcripts(transcripts_from_spatialdata({"t": kept}, "t"), expected)
+    _assert_transcripts(_load(kept), expected)
     frame = cs.tl.aggregate_to_cells(kept, _polygons())
     arrow = ds.dataset(path, format="parquet").filter(ds.field("feature_name") != "a")
     dataset = cs.tl.aggregate_to_cells(arrow, _polygons())
@@ -260,28 +247,19 @@ def test_dask_cudf_points(gene_column):
     pytest.importorskip("dask_cudf")
     table = _table(400)
     frame = dd.from_pandas(table, npartitions=3).to_backend("cudf")
-    tx = transcripts_from_spatialdata({"t": frame}, "t", gene_column=gene_column)
-    np.testing.assert_array_equal(tx.xy.get(), table[["x", "y"]])
-    if gene_column:
+    tx = _load(frame, gene_column=gene_column)
+    if gene_column is None:
+        np.testing.assert_array_equal(tx.xy.get(), table[["x", "y"]])
+    else:
         _assert_transcripts(tx, table)
-    polygons = _polygons()
-    expected = _labels(table)
     for source in (frame, frame.compute()):
-        labels = cs.tl.assign_points(source, polygons)
-        np.testing.assert_array_equal(labels, expected)
-        pairs = cs.tl.overlap_pairs(source, polygons)
-        np.testing.assert_array_equal(pairs[:, 0], np.flatnonzero(expected >= 0))
+        _assert_queries(source, table)
 
 
 @pytest.mark.parametrize("name", ["scanner", "schema", "to_batches", "to_pandas"])
 def test_pandas_columns_named_like_arrow_attributes(name):
     table = _table(400)
-    frame = table.assign(**{name: 1})
-    polygons = _polygons()
-    labels = cs.tl.assign_points(frame, polygons)
-    np.testing.assert_array_equal(labels, _labels(table))
-    pairs = cs.tl.overlap_pairs(frame, polygons)
-    np.testing.assert_array_equal(pairs[:, 0], np.flatnonzero(labels >= 0))
+    _assert_queries(table.assign(**{name: 1}), table)
 
 
 @pytest.fixture
@@ -301,13 +279,8 @@ def test_host_queries_across_cuda_allocators(tmp_path, managed_polygons, cached_
         if cached_index:
             polygons.ensure_index()
 
-    frame = pd.DataFrame(
-        {
-            "x": [5.0, 15.0, 25.0],
-            "y": [5.0, 15.0, 25.0],
-            "feature_name": ["b", "b", "a"],
-        }
-    )
+    axis = [5.0, 15.0, 25.0]
+    frame = pd.DataFrame({"x": axis, "y": axis, "feature_name": ["b", "b", "a"]})
     frame.to_parquet(tmp_path / "points.parquet", row_group_size=1)
     dataset = ds.dataset(tmp_path, format="parquet")
     with cp.cuda.using_allocator(device if managed_polygons else unified):
@@ -341,27 +314,27 @@ def test_managed_memory_takes_results_without_entries(tmp_path, case, categorica
         table["feature_name"] = pd.array([None] * len(table), dtype="string")
     if categorical:
         table["feature_name"] = table["feature_name"].astype("category")
-    for i in range(2):
-        part = table.iloc[200 * i : 200 * (i + 1)]
-        part.to_parquet(tmp_path / f"part.{i}.parquet")
-    points = dd.read_parquet(tmp_path)
     if case == "empty partition":
         table["qv"] = np.where(np.arange(400) < 200, 0, 30).astype("f4")
         points = dd.from_pandas(table, npartitions=2)
         points = points[points.qv >= 20]
         table = table.iloc[200:]
+        sources = [points]
+    else:
+        for i in range(2):
+            part = table.iloc[200 * i : 200 * (i + 1)]
+            part.to_parquet(tmp_path / f"part.{i}.parquet")
+        points = dd.read_parquet(tmp_path)
+        sources = [points]
+        if not categorical:
+            sources.append(ds.dataset(tmp_path, format="parquet"))
     polygons = _polygons()
-    inside = int((_labels(table) >= 0).sum())
-    counted = inside if case == "empty partition" else 0
-    sources = [points]
-    if case != "empty partition" and not categorical:
-        sources.append(ds.dataset(tmp_path, format="parquet"))
+    counted = (_labels(table) >= 0).sum() if case == "empty partition" else 0
     for source in sources:
         csr = cs.tl.aggregate_to_cells(source, polygons)
         assert csr.data.sum() == counted
         assert csr.indptr[-1] == csr.nnz == len(csr.data)
-    tx = transcripts_from_spatialdata({"t": points}, "t")
-    _assert_transcripts(tx, table)
+    _assert_transcripts(_load(points), table)
 
 
 @pytest.mark.usefixtures("managed")
@@ -395,13 +368,10 @@ def test_a_full_device_without_a_pool_finishes_in_host_memory(monkeypatch, call)
         if size > 32_000:
             failed.append(size)
             raise cp.cuda.runtime.CUDARuntimeError(2)
-        return cp.cuda.Memory(size)
-
-    def pointer(size):
-        return cp.cuda.MemoryPointer(allocate(size), 0)
+        return cp.cuda.MemoryPointer(cp.cuda.Memory(size), 0)
 
     monkeypatch.setattr(_assign, "_ASSIGN_WORK_BYTES", 1 << 16)
-    with cp.cuda.using_allocator(pointer):
+    with cp.cuda.using_allocator(allocate):
         if call == "assign":
             result = cs.tl.assign_points(xy, polygons)
             assert isinstance(result, np.ndarray)

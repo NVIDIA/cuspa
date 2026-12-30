@@ -20,9 +20,12 @@ from cuspa.io import _staging
 from cuspa.tl import _assign
 
 
-def grid_args(points, polys):
-    """The arguments of a query kernel up to its output."""
-    return points, *_assign._grid_args(polys, 0)
+def _squares(n, dtype):
+    offsets = cp.arange(n + 1, dtype=cp.int32)
+    corners = cp.asarray([[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]], dtype)
+    rings = cp.tile(corners, (n, 1, 1))
+    rings[:, :, 0] += cp.arange(n, dtype=dtype)[:, None]
+    return cs.Polygons(offsets, 5 * offsets, rings.reshape(-1, 2))
 
 
 def test_name_table_is_consistent_across_threads():
@@ -47,12 +50,8 @@ def test_name_table_is_consistent_across_threads():
 
 def test_name_table_takes_only_utf8_names():
     table = _staging.NameTable(["A"])
-    assert table.intern(pa.array(["", None, "A", "\U0010ffff"])).tolist() == [
-        1,
-        -1,
-        0,
-        2,
-    ]
+    entries = pa.array(["", None, "A", "\U0010ffff"])
+    assert table.intern(entries).tolist() == [1, -1, 0, 2]
     # A stray byte, and overlong, surrogate and out-of-range sequences.
     for bad in (b"be\xffta", b"\xc0\x80", b"\xed\xa0\x80", b"\xf4\x90\x80\x80"):
         data = pa.array([b"new", bad]).buffers()
@@ -160,129 +159,79 @@ def test_sort_csr_rows_renames_and_orders(index_dtype, group_entries):
         assert device[2].get().tolist() == np.array(data)[order].tolist()
 
 
-def test_aggregate_to_cells_zero_cells_exact_num_genes_and_key_widths():
-    # num_cells == 0, num_genes == 1, N > 0 must cleanly return 0 and zero indptr.
-    cells = cp.asarray([-1, 0], dtype=cp.int32)
-    genes = cp.asarray([0, 0], dtype=cp.int32)
-    indptr = cp.full(1, 99, dtype=cp.int32)
-    indices = cp.empty(2, dtype=cp.int32)
-    data = cp.empty(2, dtype=cp.int32)
-    k = _core.aggregate_to_cells(cells, genes, 0, indptr, indices, data, 0, 1)
-    assert k == 0
-    assert indptr.get().tolist() == [0]
-
-    # Non-power-of-2 num_genes rejects g == num_genes (3) instead of accepting up to 3.
-    cells = cp.asarray([0, 0, 0, 1], dtype=cp.int32)
-    genes = cp.asarray([0, 2, 3, 1], dtype=cp.int32)
-    indptr = cp.empty(3, dtype=cp.int32)
-    indices = cp.empty(4, dtype=cp.int32)
-    data = cp.empty(4, dtype=cp.int32)
-    k = _core.aggregate_to_cells(cells, genes, 2, indptr, indices, data, 0, 3)
-    assert k == 3
-    assert indptr.get().tolist() == [0, 2, 3]
-    assert indices[:k].get().tolist() == [0, 2, 1]
-    assert data[:k].get().tolist() == [1, 1, 1]
-
-    # Key-width boundaries: key_bits < 32 (uint32), key_bits == 32 with sentinel
-    # fitting in uint32, key_bits == 32 requiring uint64 sentinel, and key_bits > 32.
-    for num_cells, num_genes, c_id, g_id in [
-        (100, 50, 99, 49),
-        ((1 << 16) - 1, 1 << 16, (1 << 16) - 2, (1 << 16) - 1),
-        (1 << 16, 1 << 16, (1 << 16) - 1, (1 << 16) - 1),
-        (1 << 17, 1 << 16, (1 << 17) - 1, (1 << 16) - 1),
-    ]:
-        c = cp.asarray([c_id, c_id, -1], dtype=cp.int32)
-        g = cp.asarray([g_id, g_id, 0], dtype=cp.int32)
-        ptr = cp.empty(num_cells + 1, dtype=cp.int32)
-        idx = cp.empty(3, dtype=cp.int32)
-        val = cp.empty(3, dtype=cp.int32)
-        k = _core.aggregate_to_cells(c, g, num_cells, ptr, idx, val, 0, num_genes)
-        assert k == 1
-        assert int(ptr[c_id]) == 0 and int(ptr[c_id + 1]) == 1
-        assert idx[:1].get().tolist() == [g_id]
-        assert val[:1].get().tolist() == [2]
+def _aggregate(cells, genes, num_cells, num_genes):
+    cells, genes = cp.asarray([cells, genes], cp.int32)
+    indptr = cp.full(num_cells + 1, 99, cp.int32)
+    indices, data = cp.empty((2, len(cells)), cp.int32)
+    k = _core.aggregate_to_cells(
+        cells, genes, num_cells, indptr, indices, data, 0, num_genes
+    )
+    assert k == int(indptr[-1])
+    return indptr.tolist(), indices[:k].tolist(), data[:k].tolist()
 
 
-def test_overlap_emit_point_base_boundaries():
-    offsets = cp.asarray([0, 1], dtype=cp.int32)
-    rings = cp.asarray([0, 5], dtype=cp.int32)
-    xy = cp.asarray([[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]], dtype=cp.float32)
-    polys = cs.Polygons(offsets, rings, xy)
-
-    def make_args(pts):
-        return *grid_args(pts, polys), cp.empty(len(pts) + 1, dtype=cp.int64)
-
-    # N = 1, point_base = INT32_MAX fits in int32 out_pairs.
-    one = cp.asarray([[0.0, 0.0]], dtype=cp.float32)
-    args1 = make_args(one)
-    assert _core.overlap_count_and_scan(*args1) == 1
-    out32 = cp.empty((1, 2), dtype=cp.int32)
-    _core.overlap_emit(*args1, out32, point_base=2**31 - 1)
-    assert out32.get().tolist() == [[2**31 - 1, 0]]
-
-    # N = 1, point_base = INT64_MAX fits in int64 out_pairs.
-    out64 = cp.empty((1, 2), dtype=cp.int64)
-    _core.overlap_emit(*args1, out64, point_base=2**63 - 1)
-    assert out64.get().tolist() == [[2**63 - 1, 0]]
-
-    # N = 2 overflows at INT32_MAX for int32 and at INT64_MAX for int64.
-    two = cp.asarray([[0.0, 0.0], [0.0, 0.0]], dtype=cp.float32)
-    args2 = make_args(two)
-    assert _core.overlap_count_and_scan(*args2) == 2
-    with pytest.raises(OverflowError, match="int64 out_pairs"):
-        _core.overlap_emit(
-            *args2, cp.empty((2, 2), dtype=cp.int32), point_base=2**31 - 1
-        )
-    with pytest.raises(OverflowError, match="int64"):
-        _core.overlap_emit(
-            *args2, cp.empty((2, 2), dtype=cp.int64), point_base=2**63 - 1
-        )
-
-    # N = 0 early-returns cleanly.
-    empty = cp.empty((0, 2), dtype=cp.float32)
-    args0 = make_args(empty)
-    assert _core.overlap_count_and_scan(*args0) == 0
-    _core.overlap_emit(*args0, cp.empty((0, 2), dtype=cp.int32), point_base=2**31 - 1)
+def test_aggregate_to_cells_exact_bounds():
+    assert _aggregate([-1, 0], [0, 0], 0, 1) == ([0], [], [])
+    # Gene 3 fits the two-bit key but is outside the vocabulary.
+    result = _aggregate([0, 0, 0, 1], [0, 2, 3, 1], 2, 3)
+    assert result == ([0, 2, 3], [0, 2, 1], [1, 1, 1])
 
 
-def test_map_codes_bounds_and_sort_csr_rows_invalid_rank():
-    # Out-of-bounds lut_offsets and segment_rows must safely write -1.
-    codes = cp.asarray([0, 1, 0], dtype=cp.int32)
-    rows = cp.asarray([1, 2], dtype=cp.int32)  # does not cover index 0 or 2
-    bounds = cp.asarray([0, 99], dtype=cp.int32)  # lut_end > len(lut)
-    lut = cp.asarray([5, 6], dtype=cp.int32)
-    seen = cp.zeros(8, dtype=cp.uint8)
-    out = cp.empty(3, dtype=cp.int32)
+@pytest.mark.parametrize(
+    ("num_cells", "num_genes"),
+    # Below 32 bits, 32 bits with and without room for a sentinel, and above.
+    [(100, 50), (2**16 - 1, 2**16), (2**16, 2**16), (2**17, 2**16)],
+)
+def test_aggregate_key_widths(num_cells, num_genes):
+    c, g = num_cells - 1, num_genes - 1
+    result = _aggregate([c, c, -1], [g, g, 0], num_cells, num_genes)
+    assert result == ([0] * num_cells + [1], [g], [2])
+
+
+@pytest.mark.parametrize(
+    ("dtype", "error"), [(cp.int32, "int64 out_pairs"), (cp.int64, "int64")]
+)
+def test_overlap_emit_point_base_boundaries(dtype, error):
+    grid = _assign._grid_args(_squares(1, cp.float32), 0)
+    base = np.iinfo(dtype).max
+    # At the highest representable point index, only one point fits.
+    for n in (0, 1, 2):
+        points = cp.zeros((n, 2), cp.float32)
+        args = points, *grid, cp.empty(n + 1, cp.int64)
+        assert _core.overlap_count_and_scan(*args) == n
+        out = cp.empty((n, 2), dtype)
+        if n == 2:
+            with pytest.raises(OverflowError, match=error):
+                _core.overlap_emit(*args, out, point_base=base)
+        else:
+            _core.overlap_emit(*args, out, point_base=base)
+            assert out.tolist() == [[base, 0]] * n
+
+
+def test_map_codes_bounds():
+    # Rows 0 and 2 have no segment. Row 1's table extends past the lookup.
+    codes = cp.asarray([0, 1, 0], cp.int32)
+    rows, bounds, lut = cp.asarray([[1, 2], [0, 99], [5, 6]], cp.int32)
+    seen, out = cp.zeros(8, cp.uint8), cp.empty_like(codes)
     _core.map_codes(codes, rows, bounds, lut, out, seen)
     assert out.get().tolist() == [-1, -1, -1]
 
-    # sort_csr_rows must reject negative or >= num_columns active ranks.
-    indptr = cp.asarray([0, 2], dtype=cp.int32)
-    indices = cp.asarray([0, 1], dtype=cp.int32)
-    data = cp.asarray([1, 2], dtype=cp.int32)
+
+@pytest.mark.parametrize("rank", [[-1, 0], [0, 2]])
+def test_sort_csr_rows_invalid_rank(rank):
+    arrays = cp.asarray([[0, 2], [0, 1], [1, 2], rank], cp.int32)
     with pytest.raises(ValueError, match="rank"):
-        _core.sort_csr_rows(
-            indptr, indices, data, cp.asarray([-1, 0], dtype=cp.int32), 2
-        )
-    with pytest.raises(ValueError, match="rank"):
-        _core.sort_csr_rows(
-            indptr, indices, data, cp.asarray([0, 2], dtype=cp.int32), 2
-        )
+        _core.sort_csr_rows(*arrays, 2)
 
 
 @pytest.mark.parametrize("pt_dtype", [cp.float32, cp.float64])
 @pytest.mark.parametrize("poly_dtype", [cp.float32, cp.float64])
 def test_soa_query_bindings_match_aos(pt_dtype, poly_dtype):
-    offsets = cp.arange(3, dtype=cp.int32)
-    corners = cp.asarray([[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]], poly_dtype)
-    centers = cp.asarray([[0, 0], [1, 0]], poly_dtype)
-    xy = cp.ascontiguousarray((centers[:, None] + corners[None]).reshape(-1, 2))
-    polys = cs.Polygons(offsets, 5 * offsets, xy)
-
+    polys = _squares(2, poly_dtype)
     pts = cp.asarray([[0.5, 0.0], [3.0, 0.0], [-0.5, 0.5]], dtype=pt_dtype)
-    px, py = cp.ascontiguousarray(pts[:, 0]), cp.ascontiguousarray(pts[:, 1])
+    px, py = cp.ascontiguousarray(pts.T)
     out = cp.empty(len(pts), dtype=cp.int32)
-    args = grid_args(px, polys)
+    args = px, *_assign._grid_args(polys, 0)
     _core.assign_points(*args, out, points_y=py)
     expected_labels = cs.tl.assign_points(pts.astype(poly_dtype), polys)
     cp.testing.assert_array_equal(out, expected_labels)
