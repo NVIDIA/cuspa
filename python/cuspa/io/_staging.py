@@ -98,6 +98,20 @@ def _encode(names, column, out):
     return segments
 
 
+def _missing_genes(column, segments, codes):
+    """Count rows whose gene is null or points to a null dictionary entry."""
+    missing = 0
+    pos = 0
+    for chunk, (rows, ids) in zip(column.chunks, segments, strict=True):
+        if (ids < 0).any():
+            part = codes[pos : pos + rows]
+            missing += int((np.append(ids, np.int32(-1))[part] < 0).sum())
+        else:
+            missing += int(chunk.indices.null_count)
+        pos += rows
+    return missing
+
+
 class Stage(contextlib.AbstractContextManager):
     """Read a :class:`~cuspa.io._points.RowGroups` plan in batches, in source order.
 
@@ -124,6 +138,7 @@ class Stage(contextlib.AbstractContextManager):
         # The gene ids that the row groups list, in source order, and their flags.
         self._listed = []
         self._known = np.zeros(0, bool)
+        self.missing = 0
         total = sum(plan.rows)
         # A batch holds whole row groups, and a small table is one batch.
         self.batch_rows = max([min(_BATCH_ROWS, total), *plan.rows, 1])
@@ -225,7 +240,7 @@ class Stage(contextlib.AbstractContextManager):
                     cols[0][start:stop],
                     cols[1][start:stop],
                 )
-                return []
+                return [], 0
             table = table.filter(mask)
         if table.num_rows != stop - start:
             raise ValueError("number of points changed while reading the points")
@@ -240,8 +255,11 @@ class Stage(contextlib.AbstractContextManager):
                     at = end
             pos = 2
         if self._names is None:
-            return []
-        return _encode(self._names, table.column("gene"), cols[pos][start:stop])
+            return [], 0
+        column = table.column("gene")
+        codes = cols[pos][start:stop]
+        segments = _encode(self._names, column, codes)
+        return segments, _missing_genes(column, segments, codes)
 
     def columns(self, batches=1):
         """Yield ``(columns, segments)`` on the device, ``batches`` at a time.
@@ -257,6 +275,7 @@ class Stage(contextlib.AbstractContextManager):
         pieces = deque(enumerate(plan.rows))
         pending = deque()
         filled, parts = 0, []
+        self.missing = 0
         while pieces or pending:
             # Start the GPU before waiting for a free slot or another decode.
             if pending and filled + pending[0][1] > len(device[0]):
@@ -282,7 +301,11 @@ class Stage(contextlib.AbstractContextManager):
                 pending.append((slot, rows, reads))
             slot, rows, reads = pending.popleft()
             try:
-                segments = [part for read in reads for part in read.result()]
+                segments = []
+                for read in reads:
+                    parts_i, missing_i = read.result()
+                    segments += parts_i
+                    self.missing += missing_i
             except Exception as error:
                 # Whatever a file does to a worker, the reader that takes any
                 # file reads it, or reports what is wrong with it. The reads

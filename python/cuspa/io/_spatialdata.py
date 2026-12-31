@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import warnings
+from collections.abc import Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -19,6 +21,8 @@ from ._points import (
 )
 
 if TYPE_CHECKING:
+    from types import EllipsisType
+
     from .._types import Polygons
 
 
@@ -31,10 +35,13 @@ class Transcripts(NamedTuple):
         Device tensor of shape ``(N, 2)``.
     gene_ids
         Optional device ``int32[N]`` of gene indices (from a categorical
-        encoding of ``gene_column``), or ``None`` if no gene column.
+        encoding of ``gene_column``), or ``None`` if ``gene_column=None``.
+        Transcripts with missing gene labels are encoded as ``-1`` and ignored
+        by :func:`cuspa.tl.aggregate_to_cells`.
     gene_names
         List of gene names in category order, so ``gene_names[gene_ids[i]]``
-        recovers the original string. ``None`` if no gene column.
+        recovers the original string for non-negative ``gene_ids[i]``.
+        ``None`` if ``gene_column=None``.
     """
 
     xy: Any
@@ -297,6 +304,18 @@ def _transcript_source(pts, gene_column, dtype):
     return batches, [str(x) for x in categories]
 
 
+def _default_gene_column(points: Any) -> str:
+    """Return SpatialData's ``feature_key`` metadata if present, else ``'feature_name'``."""
+    attrs = getattr(points, "attrs", None)
+    if isinstance(attrs, Mapping):
+        sd_attrs = attrs.get("spatialdata_attrs")
+        if isinstance(sd_attrs, Mapping):
+            key = sd_attrs.get("feature_key")
+            if isinstance(key, str):
+                return key
+    return "feature_name"
+
+
 def _staged_transcripts(points, gene_column, cp, dtype):
     """Load Parquet-backed points by row group into device arrays of their size.
 
@@ -335,9 +354,10 @@ def _staged_transcripts(points, gene_column, cp, dtype):
                 # In place: a second array of the ids may not fit the device.
                 # A missing gene, -1, takes the entry appended for it.
                 cp.take(cp.asarray(np.append(rank, np.int32(-1))), ids, out=ids)
+            missing = stage.missing
     except (MemoryError, Unreadable):
         return None
-    return Transcripts(xy, ids, names)
+    return Transcripts(xy, ids, names), missing
 
 
 def _partition_transcripts(points, gene_column, cp, dtype):
@@ -363,22 +383,24 @@ def _partition_transcripts(points, gene_column, cp, dtype):
     ids = None if gene_column is None else cp.empty(rows, dtype=cp.int32)
     found = _Names()
     stop = 0
+    missing = 0
     for coords, codes, genes in parts:
         start, stop = stop, stop + len(coords)
         if stop > rows:
             break
         xy[start:stop].set(coords)
         if ids is not None:
+            missing += int((codes < 0).sum())
             ids[start:stop].set(_renumbered(codes, found.add(*genes)))
     if stop != rows:
         raise ValueError("number of points changed while reading the points frame")
     if ids is None:
-        return Transcripts(xy, None, None)
+        return Transcripts(xy, None, None), 0
     names, places = found.finish()
     if (places != np.arange(len(places))).any():
         # In place: a second array of the ids may not fit the device.
         cp.take(cp.asarray(np.append(places, np.int32(-1))), ids, out=ids)
-    return Transcripts(xy, ids, [str(name) for name in names])
+    return Transcripts(xy, ids, [str(name) for name in names]), missing
 
 
 def _renumbered(codes, table):
@@ -391,11 +413,22 @@ def _renumbered(codes, table):
     return np.append(table, np.int32(-1))[codes]
 
 
+def _warn_missing_genes(missing: int, points_key: str, gene_column: str) -> None:
+    if missing:
+        warnings.warn(
+            f"sdata[{points_key!r}][{gene_column!r}] contains {missing} "
+            f"transcript{'s' if missing != 1 else ''} with missing gene labels "
+            "(encoded as gene_id -1 and ignored by aggregate_to_cells).",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def transcripts_from_spatialdata(
     sdata: Any,
     points_key: str,
     *,
-    gene_column: str | None = "feature_name",
+    gene_column: str | None | EllipsisType = ...,
     dtype: Any = None,
 ) -> Transcripts:
     """Extract an (xy, gene_ids, gene_names) triple from a SpatialData points element.
@@ -408,15 +441,26 @@ def transcripts_from_spatialdata(
         Name of a points element. ``sdata[points_key]`` is a
         ``dask.dataframe.DataFrame`` with at least ``x`` and ``y`` columns.
     gene_column
-        Column name holding the per-transcript gene label. Values are encoded
-        as a categorical and emitted as ``int32`` codes suitable for
-        :func:`cuspa.tl.aggregate_to_cells`. Set to ``None`` to skip.
+        Column name holding the per-transcript gene label. By default, uses
+        ``sdata[points_key].attrs["spatialdata_attrs"]["feature_key"]`` when
+        present, falling back to ``"feature_name"``. Values are encoded as a
+        categorical and emitted as ``int32`` codes suitable for
+        :func:`cuspa.tl.aggregate_to_cells`; missing values are encoded as
+        ``-1`` (with a ``UserWarning`` reporting how many were missing) and
+        ignored during aggregation. Set to ``None`` to skip loading gene
+        labels.
     dtype
         Floating-point dtype for the xy tensor. Defaults to ``cupy.float32``.
 
     Returns
     -------
     :class:`Transcripts`
+
+    Raises
+    ------
+    ValueError
+        If ``x`` or ``y`` is missing, or if ``gene_column`` is not ``None``
+        and the column does not exist in ``sdata[points_key]``.
 
     Notes
     -----
@@ -432,22 +476,31 @@ def transcripts_from_spatialdata(
         dtype = cp.float32
 
     pts = sdata[points_key]
+    gene = _default_gene_column(pts) if gene_column is ... else gene_column
     if _is_dask(pts) and not len(pts.columns):
         pts = _settled(pts, ())
     if _is_dask(pts):
+        if not {"x", "y"} <= set(pts.columns):
+            raise ValueError(
+                f"sdata[{points_key!r}] must have 'x' and 'y' columns; "
+                f"got {list(pts.columns)}"
+            )
+        if gene is not None and gene not in pts.columns:
+            raise ValueError(
+                f"sdata[{points_key!r}] has no gene column {gene!r}; "
+                f"available columns: {list(pts.columns)}. "
+                "Pass gene_column=None to skip loading gene labels."
+            )
         # Parquet-backed points are read by row group where a plan says how:
         # before Dask counts the rows, for which it computes a filtered frame once.
-        gene = (
-            gene_column
-            if gene_column is not None and gene_column in pts.columns
-            else None
-        )
         staged = _staged_transcripts(pts, gene, cp, dtype)
         if staged is not None:
-            return staged
-        if not {"x", "y"} <= set(pts.columns):
-            raise ValueError("points must have 'x' and 'y' columns")
-        return _partition_transcripts(pts, gene, cp, dtype)
+            result, missing = staged
+        else:
+            result, missing = _partition_transcripts(pts, gene, cp, dtype)
+        if gene is not None:
+            _warn_missing_genes(missing, points_key, gene)
+        return result
     if callable(getattr(pts, "compute", None)):
         pts = pts.compute()
 
@@ -455,20 +508,27 @@ def transcripts_from_spatialdata(
         raise ValueError(
             f"sdata[{points_key!r}] must have 'x' and 'y' columns; got {list(pts.columns)}"
         )
+    if gene is not None and gene not in pts.columns:
+        raise ValueError(
+            f"sdata[{points_key!r}] has no gene column {gene!r}; "
+            f"available columns: {list(pts.columns)}. "
+            "Pass gene_column=None to skip loading gene labels."
+        )
 
     xy_host = pts[["x", "y"]].to_numpy()
     xy = cp.ascontiguousarray(cp.asarray(xy_host, dtype=dtype))
 
-    if gene_column is None or gene_column not in pts.columns:
+    if gene is None:
         return Transcripts(xy=xy, gene_ids=None, gene_names=None)
 
-    col = _as_genes(pts[gene_column])
+    col = _as_genes(pts[gene])
     # Stable int32 encoding via pandas categorical.
     if str(col.dtype) == "category":
         cat = col
     else:
         cat = col.astype("category")
     codes = cat.cat.codes.to_numpy().astype("int32", copy=False)
+    _warn_missing_genes(int((codes < 0).sum()), points_key, gene)
     gene_ids = cp.asarray(codes)
     gene_names = [str(x) for x in cat.cat.categories]
     return Transcripts(xy=xy, gene_ids=gene_ids, gene_names=gene_names)

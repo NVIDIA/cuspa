@@ -37,6 +37,7 @@ from ._assign import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from types import EllipsisType
 
 
 # Largest non-zero count that int32 indptr and indices can address. Beyond
@@ -525,7 +526,7 @@ def aggregate_to_cells(
     polygons: Polygons,
     num_genes: int | None = None,
     *,
-    gene_column: str = "feature_name",
+    gene_column: str | EllipsisType = ...,
     num_cells: int | None = None,
     stream: int = 0,
 ) -> CSRMatrix:
@@ -542,7 +543,9 @@ def aggregate_to_cells(
     batches
         Iterable of NumPy or CuPy ``(points, int32 gene_ids)`` pairs. The iterable
         is consumed one batch at a time; earlier point and gene-id arrays are
-        not retained after their sparse contribution is merged.
+        not retained after their sparse contribution is merged. Negative gene
+        IDs (such as ``-1`` for missing gene labels) are ignored, while values
+        ``>= num_genes`` raise ``ValueError``.
         Also accepts a SpatialData or pandas points frame, or an Arrow Dataset
         with x/y (or x_location/y_location) and a string gene column.
     polygons
@@ -550,7 +553,9 @@ def aggregate_to_cells(
     num_genes
         Number of gene columns in the output matrix.
     gene_column
-        Frame column whose values identify genes.
+        Frame column whose values identify genes. By default, uses
+        ``batches.attrs["spatialdata_attrs"]["feature_key"]`` when present,
+        falling back to ``"feature_name"``.
     num_cells
         Output row count. Defaults to ``polygons.num_polygons``.
     stream
@@ -572,7 +577,9 @@ def aggregate_to_cells(
     Notes
     -----
     Batches are merged with exact integer arithmetic, so counts are never
-    rounded.
+    rounded. Transcripts that fall outside all polygons or carry a negative
+    gene ID (for example ``-1`` from missing labels in categorical encodings
+    or :func:`cuspa.io.transcripts_from_spatialdata`) are skipped.
 
     Where the files allow, points in Parquet files with a gene column of text
     or of categories, also under one row filter or with x and y scaled, are decoded by row
@@ -607,13 +614,18 @@ def aggregate_to_cells(
             raise ValueError("num_genes must be a non-negative int32-sized integer")
 
     if tabular:
-        from ..io._spatialdata import _transcript_source
+        from ..io._spatialdata import _default_gene_column, _transcript_source
 
+        if gene_column is ...:
+            gene_column = _default_gene_column(batches)
         # A coordinate can also supply the gene labels. Select each column once.
         columns = tuple(dict.fromkeys(("x", "y", gene_column)))
         batches = _points._settled(batches, columns)
         if frame and gene_column not in batches.columns:
-            raise ValueError(f"points must contain gene column {gene_column!r}")
+            raise ValueError(
+                f"points must contain gene column {gene_column!r}; "
+                f"available columns: {list(batches.columns)}"
+            )
         # Parquet-backed points are read by row group where a plan says how,
         # into a matrix that the device can address.
         plan = _points._row_groups(batches, gene_column)
