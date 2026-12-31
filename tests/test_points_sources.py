@@ -91,6 +91,33 @@ def test_empty_gene_column_name_is_preserved_in_dask_partitions():
     np.testing.assert_array_equal(tx.xy.get(), frame[["x", "y"]])
 
 
+@pytest.mark.parametrize("ordered", [False, True])
+def test_arrow_dictionary_frame_keeps_declared_genes_and_missing_codes(ordered):
+    from cuspa.io._spatialdata import _as_genes
+
+    # Both a null index and an index pointing at a null name mean no gene.
+    # The second dictionary gives A a different code and adds two names.
+    chunks = [
+        pa.DictionaryArray.from_arrays(indices, names, ordered=ordered)
+        for indices, names in (
+            ([2, None, 0, 1], ["B", None, "A", "unused"]),
+            ([1, 0, None, 1], ["A", "C", "B", "extra"]),
+        )
+    ]
+    genes = pd.Series(pa.chunked_array(chunks), dtype=pd.ArrowDtype(chunks[0].type))
+    frame = pd.DataFrame({"x": 5.0, "y": 5.0, "feature_name": genes})
+    assert _as_genes(genes).cat.ordered == ordered
+    for points in (frame, dd.from_pandas(frame, npartitions=2)):
+        tx = _load(points)
+        assert tx.gene_names == ["B", "A", "unused", "C", "extra"]
+        np.testing.assert_array_equal(tx.gene_ids.get(), [1, -1, 0, -1, 3, 1, -1, 3])
+        counts = cs.tl.aggregate_to_cells(points, _polygons())
+        assert counts.gene_names == tx.gene_names
+        assert counts.indptr.tolist() == [0, 3, 3]
+        assert counts.indices.tolist() == [0, 1, 3]
+        assert counts.data.tolist() == [1, 2, 2]
+
+
 @pytest.mark.skipif(
     not hasattr(pa, "string_view"), reason="requires Arrow string views"
 )

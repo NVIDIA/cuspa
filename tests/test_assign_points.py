@@ -95,6 +95,25 @@ def test_assign_numpy_under_workspace_limit():
     assert empty.shape == (0,) and empty.dtype == np.int32
 
 
+@pytest.mark.parametrize("source", ["numpy", "pandas", "arrow"])
+def test_assign_rejects_output_overlapping_coordinates(source):
+    xy = np.arange(8, dtype=np.float32).reshape(2, 4)
+    x, y = xy
+    if source == "pandas":
+        pd = pytest.importorskip("pandas")
+        points = pd.DataFrame({"x": x, "y": y}, copy=False)
+    elif source == "arrow":
+        pa = pytest.importorskip("pyarrow")
+        points = pa.table({"x_location": x, "y_location": y})
+    else:
+        points = xy.T
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    for axis in (x, y):
+        # Writing the first labels would overwrite coordinates of later rows.
+        with pytest.raises(ValueError, match="overlap input coordinates"):
+            cs.tl.assign_points(points, polys, out=axis[::-1].view(np.int32))
+
+
 @pytest.mark.parametrize("pinned", [True, False])
 def test_assign_streams_into_chunk_writable_output(monkeypatch, pinned):
     polys = _polys_from_squares([_square(0, 0, 1)])

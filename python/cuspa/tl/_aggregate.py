@@ -453,7 +453,7 @@ def _aggregate_staged(plan, polygons, num_genes, num_cells, stream):
 
 
 def _aggregate_partitions(
-    frame, gene_column, polygons, num_genes, *, num_cells, stream
+    frame, gene_column, polygons, num_genes, *, columns, num_cells, stream
 ):
     """Aggregate a Dask frame by partition, computing each once.
 
@@ -493,9 +493,7 @@ def _aggregate_partitions(
 
     encode = partial(_encoded, gene_column=gene_column, dtype=np.dtype(coords.dtype))
     with coords.device, queue:
-        for xy, codes, genes in _points._partitions(
-            frame, ("x", "y", gene_column), encode
-        ):
+        for xy, codes, genes in _points._partitions(frame, columns, encode):
             codes = _renumbered(codes, found.add(*genes))
             for start in range(0, len(xy), _PARTITION_ROWS):
                 rows = slice(start, start + _PARTITION_ROWS)
@@ -618,7 +616,9 @@ def aggregate_to_cells(
     if tabular:
         from ..io._spatialdata import _transcript_source
 
-        batches = _points._settled(batches, ("x", "y", gene_column))
+        # A coordinate can also supply the gene labels. Select each column once.
+        columns = tuple(dict.fromkeys(("x", "y", gene_column)))
+        batches = _points._settled(batches, columns)
         if frame and gene_column not in batches.columns:
             raise ValueError(f"points must contain gene column {gene_column!r}")
         # Parquet-backed points are read by row group where a plan says how,
@@ -630,7 +630,7 @@ def aggregate_to_cells(
             except _HostMemoryError as error:
                 raise MemoryError(str(error)) from error
             except (MemoryError, _staging.Unreadable):
-                pass  # The bounded batches below take little memory and any file.
+                del plan  # Release the filter masks before the bounded read.
         # A read by row group that gave up leaves little hope for another on the device.
         elif _points._is_dask(batches) and {"x", "y"} <= set(batches.columns):
             try:
@@ -639,6 +639,7 @@ def aggregate_to_cells(
                     gene_column,
                     polygons,
                     num_genes,
+                    columns=columns,
                     num_cells=num_cells,
                     stream=stream,
                 )

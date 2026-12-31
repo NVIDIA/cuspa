@@ -14,7 +14,8 @@ cell_ids = cs.tl.assign_points(points_xy, polygons)
 you can also pass NumPy coordinates, a SpatialData points frame, an Arrow
 dataset, or Arrow record batches directly. These inputs return NumPy labels.
 CuPy inputs also return NumPy labels if a label array would exceed available
-GPU memory. Use `out=` to supply a label array.
+GPU memory. A NumPy label array passed as `out=` must not share storage with
+the input coordinates.
 
 `overlap_pairs(points, polygons)` returns every matching point and polygon.
 Device results have two `int32` columns. Host inputs return a NumPy array with
@@ -47,8 +48,8 @@ csr = cs.tl.aggregate_to_cells(
 cuSpa aggregates batches on the GPU while the counts and workspace fit.
 A points frame, Arrow dataset or iterable of NumPy batches returns a NumPy-backed
 CSR. CuPy batches return a device CSR while GPU memory permits. When GPU memory
-runs short, cuSpa determines the size of the host CSR and fills its arrays on
-a second pass. For a one-shot source, cuSpa keeps partial counts in host RAM.
+runs short, cuSpa determines the size of the host CSR before filling its arrays.
+For a one-shot source, cuSpa keeps partial counts in host RAM.
 If even the row offsets of a batch exceed GPU memory, it saves the cell labels
 and gene IDs for that batch on the host. If the final host arrays do not fit
 in RAM, aggregation raises `MemoryError` without rereading the input.
@@ -78,14 +79,14 @@ from the same shuffle. Allow enough host memory for the largest such group.
 ## Points in Parquet files
 
 `assign_points`, `overlap_pairs`, `aggregate_to_cells` and
-`cs.io.transcripts_from_spatialdata` read points in Parquet files by row group:
-worker threads decode the row groups into page-locked memory while the GPU works
-on the batch before. This covers
+`cs.io.transcripts_from_spatialdata` can read Parquet-backed Dask frames by
+row group. Worker threads decode each group into page-locked memory while
+the GPU processes the previous batch. This works for an unmodified frame,
+a single row filter or scaled coordinates.
 
-- a Dask frame over Parquet files, such as the points of a SpatialData store, as
-  it is, under one row filter, or with scaled coordinates;
-- an Arrow dataset, `pyarrow.dataset.dataset(path, format="parquet")`, as it is
-  or under `Dataset.filter`.
+The three `cs.tl` functions also accept Arrow datasets such as
+`pyarrow.dataset.dataset(path, format="parquet")`, with or without
+`Dataset.filter`.
 
 ```python
 import dask.dataframe as dd
@@ -124,13 +125,15 @@ The gene names of a frame of categories are its categories, in their order, also
 those that no row has. Those of text, and of an Arrow dataset, are the sorted
 names that occur.
 
-A frame that is sorted, shuffled or merged is computed once, as a whole, in host
-memory: store the result as Parquet first if it does not fit. Where the counts of
-a frame do not fit the device, `aggregate_to_cells` reads it twice, and raises an
-error if a step gives other genes the second time: call `points.persist()` first.
-A count matrix that outgrows the GPU is built in host memory, which takes more
-reads of the points. The page-locked batches stay in CuPy's pinned memory pool
-until `cupy.get_default_pinned_memory_pool().free_all_blocks()` frees them.
+cuSpa computes a sorted, shuffled or merged frame in host memory. Store it
+as Parquet first if it does not fit. If the count matrix outgrows the GPU,
+`aggregate_to_cells` may reread the input to build the matrix in host memory.
+For a row-group read, it collects gene names, identifies the cell–gene pairs
+and then counts them in separate passes. Keep the input stable between passes.
+For a Dask frame that can change, use `points = points.persist()` first.
+
+CuPy caches page-locked batches until you call
+`cupy.get_default_pinned_memory_pool().free_all_blocks()`.
 
 ## Buffer lifetime and streams
 

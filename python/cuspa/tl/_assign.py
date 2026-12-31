@@ -113,6 +113,37 @@ def _is_non_cupy_device(points: Any) -> bool:
     return mod != "cupy" and hasattr(points, "__cuda_array_interface__")
 
 
+def _coordinate_buffers(points):
+    """Expose existing host storage without computing or copying coordinates."""
+    if isinstance(points, np.ndarray):
+        yield points
+        return
+    if _array_mod(points) in ("pandas", "geopandas"):
+        columns = (points[k].values for k in "xy" if k in points.columns)
+    elif _array_mod(points) == "pyarrow" and hasattr(points, "columns"):
+        columns = (points[k] for k in _points._point_columns(points.schema).values())
+    else:
+        return
+    for column in columns:
+        # Nullable pandas columns wrap a NumPy array or Arrow chunks.
+        column = getattr(column, "_pa_array", column)
+        values = getattr(column, "_data", column)
+        if isinstance(values, np.ndarray):
+            yield values
+        elif _array_mod(values) == "pyarrow":
+            import pyarrow as pa
+
+            dtype = values.type
+            if not (pa.types.is_floating(dtype) or pa.types.is_integer(dtype)):
+                continue
+            width = dtype.bit_width // 8
+            chunks = (values,) if isinstance(values, pa.Array) else values.iterchunks()
+            for chunk in chunks:
+                data = chunk.buffers()[1]
+                if data is not None and data.is_cpu:
+                    yield data.slice(chunk.offset * width, len(chunk) * width)
+
+
 def _staged_plan(points, polygons):
     """Plan a read by row group of lazy points for CuPy polygons, or None."""
     cupy = _array_mod(polygons.points_xy) == "cupy"
@@ -342,14 +373,11 @@ def assign_points(
             rows = getattr(points, "num_rows", None)
             if not isinstance(rows, int):
                 rows = None  # A column of a frame, or a method.
-        if isinstance(out, np.ndarray) and not out.flags.writeable:
-            raise ValueError("out must be writable")
-        if (
-            isinstance(points, np.ndarray)
-            and isinstance(out, np.ndarray)
-            and np.shares_memory(out, points)
-        ):
-            raise ValueError("out must not overlap input coordinates")
+        if isinstance(out, np.ndarray):
+            if not out.flags.writeable:
+                raise ValueError("out must be writable")
+            if any(np.shares_memory(out, buf) for buf in _coordinate_buffers(points)):
+                raise ValueError("out must not overlap input coordinates")
         plain = out is None or isinstance(out, np.ndarray)
         plan = _staged_plan(points, polygons) if plain else None
         if plan is not None:
@@ -463,7 +491,7 @@ def overlap_pairs(
             labels = np.empty(sum(plan.rows), np.int32) if return_labels else None
             return _staged(plan, polygons, predicate, stream, labels, overlap=True)
         except (MemoryError, _staging.Unreadable):
-            pass  # The bounded batches below take little memory and any file.
+            del plan  # Release the row masks before restarting in bounded batches.
     # A one-shot source may have an unknown number of points, including misses.
     labels = bytearray() if return_labels else None
     batches = _overlap_batches(

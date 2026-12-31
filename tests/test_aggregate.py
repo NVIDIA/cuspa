@@ -520,6 +520,19 @@ def test_aggregate_does_not_return_partial_input_on_source_error(cell):
         cs.tl.aggregate_to_cells(broken(), cell, 1)
 
 
+@pytest.mark.parametrize("gene_column,counts", [("x", [2, 1]), ("y", [1, 2])])
+def test_dask_coordinate_as_gene_column(cell, gene_column, counts):
+    import dask.dataframe as dd
+    import pandas as pd
+
+    table = pd.DataFrame({"x": [0.5, 0.0, 0.0], "y": [0.0, 0.5, 0.5]})
+    frame = dd.from_pandas(table, npartitions=2)
+    for points in (frame, frame.sort_values("x")):
+        csr = cs.tl.aggregate_to_cells(points, cell, gene_column=gene_column)
+        assert csr.gene_names == ["0.0", "0.5"]
+        _assert_host(csr, [0, 2], [0, 1], counts)
+
+
 @pytest.fixture
 def transcripts(tmp_path):
     pa = pytest.importorskip("pyarrow")

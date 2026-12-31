@@ -424,17 +424,13 @@ def same(got, want, call):
         np.testing.assert_equal(a, b, err_msg=call)
 
 
-@contextlib.contextmanager
 def room(limit):
-    """Temporarily cap memory above the current pool usage."""
-    pool = cp.get_default_memory_pool()
-    pool.free_all_blocks()
-    original = pool.get_limit()
-    pool.set_limit(size=limit and pool.used_bytes() + limit)
-    try:
-        yield
-    finally:
-        pool.set_limit(size=original)
+    """Keep earlier tests' cached allocations outside the memory cap."""
+    if not limit:
+        return contextlib.nullcontext()
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=limit)
+    return cp.cuda.using_allocator(pool.malloc)
 
 
 def check(source, raises=(), limit=0, only=(), grid=None, **squares):

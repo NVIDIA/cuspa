@@ -14,6 +14,7 @@ from ._points import (
     _parquet_source,
     _partitions,
     _settled,
+    _steps,
     _string_gene,
 )
 
@@ -87,12 +88,36 @@ def _as_genes(column):
     """Return a gene column with an Arrow dictionary as pandas categories."""
     import pandas as pd
 
-    if isinstance(column.dtype, pd.ArrowDtype):
-        import pyarrow as pa
+    if not isinstance(column.dtype, pd.ArrowDtype):
+        return column
+    import numpy as np
+    import pyarrow as pa
 
-        if pa.types.is_dictionary(column.dtype.pyarrow_dtype):
-            return column.astype("category")
-    return column
+    dtype = column.dtype.pyarrow_dtype
+    if not pa.types.is_dictionary(dtype):
+        return column
+
+    # Arrow cannot unify dictionaries with null entries, and pandas may ask
+    # for a zero-copy view of nullable indices. Remap only the dictionaries,
+    # keeping unused names in declaration order across chunks.
+    names = {}
+    codes = np.empty(len(column), np.int32)
+    start = 0
+    for chunk in column.array.__arrow_array__().iterchunks():
+        lookup = pa.array(
+            [
+                -1 if pd.isna(name) else names.setdefault(name, len(names))
+                for name in chunk.dictionary.to_pylist()
+            ],
+            type=pa.int32(),
+        )
+        stop = start + len(chunk)
+        codes[start:stop] = lookup.take(chunk.indices).fill_null(-1).to_numpy()
+        start = stop
+    genes = pd.Categorical.from_codes(
+        codes, categories=list(names), ordered=dtype.ordered
+    )
+    return pd.Series(genes, index=column.index, name=column.name)
 
 
 def _encoded(part, gene_column, dtype):
@@ -316,20 +341,23 @@ def _staged_transcripts(points, gene_column, cp, dtype):
 
 
 def _partition_transcripts(points, gene_column, cp, dtype):
-    """Load points by partition, computing each once."""
+    """Size the device output before uploading the encoded partitions."""
     import numpy as np
 
     columns = ("x", "y")
     if gene_column is not None and gene_column not in columns:
         columns += (gene_column,)
     encode = partial(_encoded, gene_column=gene_column, dtype=np.dtype(dtype))
+    parts = _partitions(points, columns, encode)
     if _parquet_source(points) is not None:
         rows = len(points["x"])  # Files state their length.
-        parts = _partitions(points, columns, encode)
+    elif _steps(points) == "rows":
+        # Count in bounded groups with the same projection as the upload.
+        # Parquet metadata can rename x and y, so reading x alone may fail.
+        rows = sum(_partitions(points, columns, len))
     else:
-        # Dask counts the rows of any other frame by computing it, and fails to
-        # under some filters.
-        parts = list(_partitions(points, columns, encode, together=True))
+        # Arbitrary transforms (e.g. sampling) may give different rows on replay.
+        parts = list(parts)
         rows = sum(len(part[0]) for part in parts)
     xy = cp.empty((rows, 2), dtype=dtype)
     ids = None if gene_column is None else cp.empty(rows, dtype=cp.int32)
@@ -395,9 +423,9 @@ def transcripts_from_spatialdata(
     Where the files allow, points read from Parquet into ``float32`` or
     ``float64`` are decoded by row group on worker threads, also under one row
     filter or with scaled coordinates, where a gene column that is read is text or
-    categories of text. Other points read from Parquet are read once, a few
-    partitions at a time. The columns of any other frame are
-    computed once and held in host memory meanwhile.
+    categories of text. Other row-wise Parquet reads use bounded groups of
+    partitions and may count rows before loading them. For other transforms
+    cuSpa holds the computed columns in host memory to avoid recomputation.
     """
     cp = _require_cupy()
     if dtype is None:
@@ -434,7 +462,7 @@ def transcripts_from_spatialdata(
     if gene_column is None or gene_column not in pts.columns:
         return Transcripts(xy=xy, gene_ids=None, gene_names=None)
 
-    col = pts[gene_column]
+    col = _as_genes(pts[gene_column])
     # Stable int32 encoding via pandas categorical.
     if str(col.dtype) == "category":
         cat = col

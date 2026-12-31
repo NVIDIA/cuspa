@@ -57,9 +57,17 @@ def _steps(frame):
     # Dask reads a file by one of these. The one through Arrow's filesystem joins
     # small files, which changes the answer of a step where their types differ.
     read = getattr(parquet, "ReadParquetFSSpec", ())
+
+    def rowwise(step):
+        # A delayed task or a user callback may change the rows on replay.
+        if type(step).__name__ == "_DelayedExpr":
+            return _dask_delayed_value(step) is not None
+        if isinstance(step, getattr(accessor, "FunctionMap", ())):
+            return not any(map(callable, (*step.args, *step.kwargs.values())))
+        return isinstance(step, (*kinds, read))
+
     if type(expr) is getattr(parquet, "ReadParquetPyarrowFS", None) or all(
-        isinstance(step, (*kinds, read)) or type(step).__name__ == "_DelayedExpr"
-        for step in steps
+        map(rowwise, steps)
     ):
         return "rows"
     blockwise = getattr(_expr, "Blockwise", ())
@@ -127,12 +135,11 @@ def _partition_groups(parts):
             start = i + 1
 
 
-def _partitions(frame, columns, convert=None, *, together=False):
+def _partitions(frame, columns, convert=None):
     """Yield ``columns`` of a frame as pandas, partition by partition.
 
     ``convert`` is called on each, for files on the threads that read them, and on
-    a million rows at a time of a frame that is in memory as a whole. With
-    ``together``, Dask computes all partitions in one call.
+    a million rows at a time of a frame that is in memory as a whole.
     """
     steps = _steps(frame) if _is_dask(frame) else None
     if steps in (None, "whole"):
@@ -146,9 +153,7 @@ def _partitions(frame, columns, convert=None, *, together=False):
     import dask
 
     parts = _delayed(frame, columns)
-    if together:
-        groups = (parts,)
-    elif steps == "rows":
+    if steps == "rows":
         groups = batched(parts, _PARTITIONS_AT_ONCE)
     else:
         groups = _partition_groups(parts)

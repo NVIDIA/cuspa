@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+import weakref
 from unittest.mock import Mock
 
 import pytest
@@ -302,8 +303,6 @@ def test_device_points_that_another_stream_still_computes(monkeypatch, call):
 
 @pytest.mark.parametrize("host_counts", [False, True])
 def test_a_generator_of_device_batches_keeps_one_batch(monkeypatch, host_counts):
-    import weakref
-
     alive, most = set(), []
 
     def batches():
@@ -562,14 +561,56 @@ def test_the_loader_reads_categorical_files_once(tmp_path, monkeypatch, genes):
             assert (np.diff(csr.indices[start:stop]) > 0).all()
 
 
-def test_partitions_of_files_are_computed_side_by_side(tmp_path, monkeypatch):
+@pytest.mark.parametrize("filtered", [False, True])
+def test_partitions_of_files_are_computed_side_by_side(tmp_path, monkeypatch, filtered):
     table = _table().astype({"feature_name": "category"})
     points = _parquet_frame(tmp_path, table, files=12)
+    if filtered:
+        points = points[points.qv > 20.3]
+        table = table[table.qv > 20.3]
     sizes = _watch_compute(monkeypatch)
     monkeypatch.setattr(_points, "_PARTITIONS_AT_ONCE", 5, raising=False)
     monkeypatch.setattr(_points, "_row_groups", lambda *_: None)
-    _load(points)
-    assert sizes == [5, 5, 2]
+    _assert_transcripts(_load(points), table)
+    assert sizes == [5, 5, 2] * (2 if filtered else 1)
+
+
+def test_loader_evaluates_filter_tasks_once(tmp_path):
+    table = _table(400)
+    points = _parquet_frame(tmp_path, table, files=4)
+    calls = []
+
+    @dask.delayed
+    def choices():
+        calls.append(1)
+        return ["a"]
+
+    kept = points[points.feature_name.isin(choices())]
+    _assert_transcripts(_load(kept), table[table.feature_name == "a"])
+    assert len(calls) == 1
+
+
+def test_bounded_reads_release_failed_filter_masks(tmp_path, monkeypatch):
+    points = _parquet_frame(tmp_path, _table())
+    kept = points[points.qv >= 20]
+    masks = []
+    delayed = _points._delayed
+
+    def fail(plan, *args, **kwargs):
+        masks.extend(weakref.ref(m) for m in plan.masks if m is not None)
+        raise MemoryError
+
+    def fallback(*args):
+        assert masks and all(ref() is None for ref in masks)
+        return delayed(*args)
+
+    monkeypatch.setattr(_assign, "_staged", fail)
+    monkeypatch.setattr(_aggregate, "_aggregate_staged", fail)
+    monkeypatch.setattr(_points, "_delayed", fallback)
+    for call in (cs.tl.assign_points, cs.tl.overlap_pairs, cs.tl.aggregate_to_cells):
+        masks.clear()
+        call(kept, _polygons())
+        assert masks
 
 
 LISTS = [["Z", "b", "unused", "a", "c", "d"], ["d", "Y", "c", "b", "a"]]
