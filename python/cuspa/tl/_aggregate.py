@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -13,7 +12,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .. import _core
-from .._memory import _gpu_free_bytes, release_cached_blocks
+from .._memory import (
+    _gpu_free_bytes,
+    _host_memory,
+    _HostMemoryError,
+    release_cached_blocks,
+)
 from .._types import (
     Polygons,
     _array_device,
@@ -47,10 +51,6 @@ _PARTITION_ROWS = 1 << 23
 _DEVICE_ROWS = 1 << 20
 # Non-zeros from which a merge first returns the cached blocks of earlier ones.
 _LARGE_MERGE = 1 << 29
-
-
-class _HostMemoryError(MemoryError):
-    """Host allocation failure that retrying with smaller GPU batches cannot fix."""
 
 
 @dataclass(slots=True)
@@ -299,15 +299,6 @@ def _finish(runs, names, rank, num_genes, stream):
     return arrays
 
 
-@contextlib.contextmanager
-def _host_memory():
-    """Say that it is the host that has no room: no other step needs less."""
-    try:
-        yield
-    except MemoryError as exc:
-        raise _HostMemoryError(str(exc)) from exc
-
-
 def _host_outputs(arrays):
     """Every reader needs the same final CSR buffers, regardless of batch size."""
     with _host_memory():
@@ -373,7 +364,9 @@ def _staged_host(plan, count, num_genes, num_cells, batches):
             tasks = []
             for (x, y, codes), parts in stage.columns(batches):
                 stage.gene_ids(codes, parts, codes)
-                run = count((x, y), codes, max(1, len(genes)))
+                if not genes:
+                    continue
+                run = count((x, y), codes, len(genes))
                 if not run.nnz:
                     continue
                 # Two runs at most hold slots, as many as the batches leave.

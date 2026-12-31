@@ -133,7 +133,8 @@ __global__ void csr_rel_offsets_kernel(I const* indptr,
   auto const off = static_cast<std::int64_t>(indptr[row_begin + r]);
   if (off < base || off > base + n) {
     atomicOr(invalid, 4);
-    rel_offsets[r] = 0;
+    if (rel_offsets)
+      rel_offsets[r] = 0;
     return;
   }
   if (r < group_rows) {
@@ -141,7 +142,8 @@ __global__ void csr_rel_offsets_kernel(I const* indptr,
     if (next < off || next > base + n)
       atomicOr(invalid, 4);
   }
-  rel_offsets[r] = static_cast<std::int32_t>(off - base);
+  if (rel_offsets)
+    rel_offsets[r] = static_cast<std::int32_t>(off - base);
 }
 
 template <typename I>
@@ -227,8 +229,23 @@ void run_sort_csr_rows(I const* indptr,
     auto const gr  = group.end - group.begin;
     max_group_rows = gr > max_group_rows ? gr : max_group_rows;
   }
-  if (largest < 1)
+  if (largest < 1) {
+    if (num_rows > 1) {
+      DeviceBuffer<int> d_invalid{1, stream};
+      CS_CHECK(cudaMemsetAsync(d_invalid.ptr, 0, sizeof(int), stream));
+      csr_rel_offsets_kernel<I>
+          <<<stage_grid(static_cast<std::int64_t>(num_rows) + 1), STAGE_BLOCK, 0, stream>>>(
+              indptr, 0, num_rows, first_off, 0, nullptr, d_invalid.ptr);
+      CS_CHECK(cudaGetLastError());
+      int invalid_host = 0;
+      CS_CHECK(cudaMemcpyAsync(
+          &invalid_host, d_invalid.ptr, sizeof(int), cudaMemcpyDeviceToHost, stream));
+      CS_CHECK(cudaStreamSynchronize(stream));
+      if (invalid_host & 4)
+        throw std::invalid_argument("CSR indptr must be non-decreasing and within indices");
+    }
     return;
+  }
 
   auto const count = static_cast<std::size_t>(largest);
   DeviceBuffer<std::uint32_t> keys{count, stream};

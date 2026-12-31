@@ -233,3 +233,47 @@ def test_overlap_pages_masks_zero_and_single_match(monkeypatch, hits):
     assert len(pages) == hits
     if hits:
         assert pages[0].tolist() == [[0, 0]]
+
+
+def test_overlap_staged_pairs_resize_oom_does_not_rescan(tmp_path, monkeypatch):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.dataset as ds
+
+    from cuspa.io import _staging
+
+    table = pa.table({"x": [0.0, 5.0, 0.25], "y": [0.0, 5.0, -0.25]})
+    ds.write_dataset(table, tmp_path, format="parquet")
+    source = ds.dataset(tmp_path, format="parquet")
+    polys = _polys_from_squares([_square(0, 0, 1)])
+
+    def rescan(*args, **kwargs):
+        pytest.fail("retried the read after HostPairs resize failed")
+
+    monkeypatch.setattr(_assign, "_overlap_batches", rescan)
+
+    class _FullMap:
+        def __init__(self, real):
+            self._real = real
+
+        def __len__(self):
+            return 0
+
+        def resize(self, size):
+            raise OSError("no space left")
+
+        def close(self):
+            self._real.close()
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    real_init = _staging.HostPairs.__init__
+
+    def wrapped_init(self, stage, rows):
+        real_init(self, stage, rows)
+        self._capacity = 0
+        self._map = _FullMap(self._map)
+
+    monkeypatch.setattr(_staging.HostPairs, "__init__", wrapped_init)
+    with pytest.raises(MemoryError, match="insufficient host memory for the pairs"):
+        cs.tl.overlap_pairs(source, polys)

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from .. import _core
-from .._memory import _collect_host, _gpu_free_bytes
+from .._memory import _collect_host, _gpu_free_bytes, _HostMemoryError
 from .._types import (
     Polygons,
     _array_device,
@@ -82,6 +82,20 @@ def _empty_int32_like(ref: Any, shape) -> Any:
     return _empty_like(ref, shape, "int32")
 
 
+def _device_span(a: Any) -> tuple[int, int]:
+    if _array_mod(a) == "torch":
+        nbytes = int(a.numel()) * int(a.element_size())
+        return (int(a.data_ptr()), nbytes) if nbytes else (0, 0)
+    nbytes = int(a.nbytes)
+    return (int(a.data.ptr), nbytes) if nbytes else (0, 0)
+
+
+def _device_buffers_overlap(a: Any, b: Any) -> bool:
+    a_ptr, a_len = _device_span(a)
+    b_ptr, b_len = _device_span(b)
+    return bool(a_len and b_len and a_ptr < b_ptr + b_len and b_ptr < a_ptr + a_len)
+
+
 def _validate_query_arrays(
     points_xy: Any, polygons: Polygons, out: Any | None = None
 ) -> None:
@@ -100,6 +114,10 @@ def _validate_query_arrays(
         raise TypeError("points and polygon coordinates must have the same dtype")
     if out is not None:
         _require_array(out, "out", ndim=1, dtype="int32", module=module, device=device)
+        if int(out.shape[0]) != int(points_xy.shape[0]):
+            raise ValueError("out_cell_id size must equal number of points")
+        if _device_buffers_overlap(points_xy, out):
+            raise ValueError("out must not overlap input coordinates")
 
 
 def _workspace_bytes(cp):
@@ -113,12 +131,13 @@ def _is_non_cupy_device(points: Any) -> bool:
     return mod != "cupy" and hasattr(points, "__cuda_array_interface__")
 
 
-def _coordinate_buffers(points):
-    """Expose existing host storage without computing or copying coordinates."""
+def _batch_coordinate_buffers(points):
     if isinstance(points, np.ndarray):
         yield points
         return
-    if _array_mod(points) in ("pandas", "geopandas"):
+    if isinstance(points, dict):
+        columns = (points[k] for k in ("x", "y") if k in points)
+    elif _array_mod(points) in ("pandas", "geopandas"):
         columns = (points[k].values for k in "xy" if k in points.columns)
     elif _array_mod(points) == "pyarrow" and hasattr(points, "columns"):
         columns = (points[k] for k in _points._point_columns(points.schema).values())
@@ -126,6 +145,7 @@ def _coordinate_buffers(points):
         return
     for column in columns:
         # Nullable pandas columns wrap a NumPy array or Arrow chunks.
+        column = getattr(column, "_values", column)
         column = getattr(column, "_pa_array", column)
         values = getattr(column, "_data", column)
         if isinstance(values, np.ndarray):
@@ -142,6 +162,15 @@ def _coordinate_buffers(points):
                 data = chunk.buffers()[1]
                 if data is not None and data.is_cpu:
                     yield data.slice(chunk.offset * width, len(chunk) * width)
+
+
+def _coordinate_buffers(points):
+    """Expose existing host storage without computing or copying coordinates."""
+    if isinstance(points, (list, tuple)):
+        for batch in points:
+            yield from _batch_coordinate_buffers(batch)
+        return
+    yield from _batch_coordinate_buffers(points)
 
 
 def _staged_plan(points, polygons):
@@ -384,14 +413,22 @@ def assign_points(
             total = sum(plan.rows)
             if out is not None and out.shape != (total,):
                 raise ValueError("out has the wrong shape")
+            target = out
             try:
-                if out is None:
-                    out = np.empty(total, np.int32)
-                return _staged(plan, polygons, predicate, stream, out)
-            except (MemoryError, _staging.Unreadable):
+                if target is None:
+                    target = np.empty(total, np.int32)
+                return _staged(plan, polygons, predicate, stream, target)
+            except (MemoryError, _staging.Unreadable) as error:
                 # Restart at row zero in the same label array, even if the
-                # staged reader already filled part of it.
+                # staged reader already filled part of it, unless the source
+                # length itself changed and the caller did not supply out.
                 del plan
+                if (
+                    out is None
+                    and target is not None
+                    and not isinstance(error.__cause__, ValueError)
+                ):
+                    out = target
         labels = _assignment_batches(
             points, polygons, predicate=predicate, stream=stream
         )
@@ -490,6 +527,8 @@ def overlap_pairs(
         try:
             labels = np.empty(sum(plan.rows), np.int32) if return_labels else None
             return _staged(plan, polygons, predicate, stream, labels, overlap=True)
+        except _HostMemoryError as error:
+            raise MemoryError(str(error)) from error
         except (MemoryError, _staging.Unreadable):
             del plan  # Release the row masks before restarting in bounded batches.
     # A one-shot source may have an unknown number of points, including misses.

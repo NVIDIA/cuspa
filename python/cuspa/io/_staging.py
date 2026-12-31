@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from .. import _core
+from .._memory import _HostMemoryError
 
 # Rows of a batch: large enough that kernel launches and merges stay rare,
 # small enough that its page-locked slot is quick to allocate.
@@ -428,7 +429,7 @@ class HostPairs:
         try:
             self._map.resize(size)
         except OSError as error:
-            raise MemoryError("insufficient host memory for the pairs") from error
+            raise _HostMemoryError("insufficient host memory for the pairs") from error
 
     def append(self, page):
         """Download ``page``, a device ``int64[k, 2]``, and queue it for the result."""
