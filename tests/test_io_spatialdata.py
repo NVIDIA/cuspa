@@ -13,9 +13,13 @@ import dask.dataframe as dd
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.dataset as ds
 from shapely.geometry import Polygon
 
 import cuspa as cs
+from cuspa.io._points import _parquet_source, _row_groups, host_points
+from cuspa.io._spatialdata import _transcript_source
 
 
 def _square_geom(cx: float, cy: float, r: float) -> Polygon:
@@ -58,6 +62,99 @@ def _tiny_sdata():
     return sd.SpatialData(shapes={"cells": shapes}, points={"transcripts": points})
 
 
+def test_live_parquet_coordinates_follow_frame_order_and_edits(tmp_path):
+    for i in (1, 2, 10):
+        part = pd.DataFrame({"x": [i + 1e-9, -1.0], "y": [0.0, i]})
+        if i == 1:
+            part = part.astype("float32")
+        part.to_parquet(tmp_path / f"part.{i}.parquet", row_group_size=1)
+    points = dd.read_parquet(tmp_path)
+    filtered = dd.read_parquet(tmp_path, filters=[("x", ">", 0)])
+    split = dd.read_parquet(tmp_path, split_row_groups=True).partitions[1::2]
+    edited = points[points.x > 0].assign(y=lambda df: df.x + 4)
+    for frame in (points, filtered, split, edited):
+        blocks = list(host_points(frame, rows=1, dtype=np.float64))
+        assert all(len(block) == 1 for block in blocks)
+        expected = frame.compute()[["x", "y"]]
+        np.testing.assert_array_equal(np.concatenate(blocks), expected)
+
+
+def test_pointsmodel_parquet_aliases_and_row_groups(tmp_path):
+    path = tmp_path / "transcripts.parquet"
+    axes = {"x": "x_location", "y": "y_location"}
+    genes = ["b", None, "c", "b", "a", "b", "c"]
+    y = np.arange(len(genes), dtype=np.float32)
+    data = pd.DataFrame(
+        {
+            "y_location": y,
+            "x_location": y[::-1],
+            "gene": pd.array(genes, dtype="string"),
+        }
+    )
+    data.to_parquet(path, row_group_size=2)
+    raw = dd.read_parquet(path, split_row_groups=2)
+    points = sd.models.PointsModel.parse(raw, coordinates=axes, sort=False)
+    src = _parquet_source(points, dictionary="gene")
+    assert src.aliases == axes
+    plan = _row_groups(points, "gene")
+    for _ in range(2):
+        rows = pa.concat_tables([plan.read(i) for i in range(len(plan.pieces))])
+        np.testing.assert_array_equal(rows["x"], y[::-1])
+        np.testing.assert_array_equal(rows["y"], y)
+        assert rows["gene"].to_pylist() == genes
+
+    for edit in ({"x": points.x + 1}, {"gene": raw.gene.str.upper()}):
+        edited = points.assign(**edit)
+        assert _parquet_source(edited, dictionary="gene") is None
+        assert _row_groups(edited, "gene") is None
+    xy = dd.read_parquet(path, columns=list(axes.values()))
+    coords = sd.models.PointsModel.parse(xy, coordinates=axes, sort=False)
+    assert _parquet_source(coords) is not None
+    assert _row_groups(coords) is not None
+
+
+def _check_transcript_batches(points, expected):
+    genes = expected.gene.astype("category").cat
+    batches, names = _transcript_source(points, "gene", np.float64)
+    assert names == list(genes.categories)
+    for _ in range(2):  # The source must be replayable.
+        xy, ids = zip(*batches(), strict=True)
+        np.testing.assert_array_equal(np.concatenate(ids), genes.codes)
+        np.testing.assert_array_equal(np.concatenate(xy), expected[["x", "y"]])
+
+
+@pytest.mark.parametrize("all_missing", [False, True])
+def test_live_parquet_transcripts_preserve_gene_codes_and_edits(tmp_path, all_missing):
+    for i, genes in [(1, ["z", None]), (2, ["a", "z"]), (10, ["b", "a"])]:
+        frame = pd.DataFrame({"x": [float(i), -2.0], "y": [0.0, 1.0]})
+        frame["gene"] = pd.array([None, None] if all_missing else genes, dtype="string")
+        frame.to_parquet(tmp_path / f"part.{i}.parquet", row_group_size=1)
+    points = dd.read_parquet(tmp_path)
+    edited = points[points.x > 0].assign(gene=lambda df: df.gene.fillna("missing"))
+    for source in (points, edited):
+        _check_transcript_batches(source, source.compute())
+
+
+def test_arrow_vocabulary_contains_only_observed_values():
+    # The same dictionary gains an observed gene only in a later batch.
+    dictionary = pa.array(["b", "a", "unused"])
+    indices = [[0] * 128 + [None], [1, 0], [1]]
+    batches = []
+    for codes in indices:
+        genes = pa.DictionaryArray.from_arrays(pa.array(codes, pa.int32()), dictionary)
+        xy = pa.array(np.zeros(len(codes), np.float32))
+        batches.append(pa.record_batch([xy, xy, genes], names=["x", "y", "gene"]))
+
+    source, names = _transcript_source(
+        ds.dataset(pa.Table.from_batches(batches)), "gene", np.float32
+    )
+    assert names == ["a", "b"]
+    for _ in range(2):
+        np.testing.assert_array_equal(
+            np.concatenate([ids for _, ids in source()]), [1] * 128 + [-1, 0, 1, 0]
+        )
+
+
 def test_from_spatialdata_polygons_roundtrip():
     sdata = _tiny_sdata()
     polys = cs.io.from_spatialdata(sdata, "cells")
@@ -68,6 +165,18 @@ def test_from_spatialdata_polygons_roundtrip():
 
     aabbs = cp.asnumpy(polys.ensure_aabbs())
     assert np.allclose(aabbs, [[-1, -1, 1, 1], [9, 9, 11, 11]])
+
+
+@pytest.mark.parametrize("categorical", [False, True])
+def test_transcript_partitions_share_eager_gene_codes(categorical):
+    genes = pd.Series(["z", None, "a"], dtype="string")
+    if categorical:
+        genes = genes.astype(pd.CategoricalDtype(["z", "unused", "a"]))
+    frame = pd.DataFrame({"x": [1, 2, 3], "y": [4, 5, 6], "gene": genes})
+    points = dd.from_pandas(frame, npartitions=3)
+    if categorical:
+        points = points.assign(gene=points.gene.cat.as_unknown())
+    _check_transcript_batches(points, frame)
 
 
 def test_transcripts_from_spatialdata_categorical_gene_ids():
@@ -91,6 +200,10 @@ def test_spatialdata_end_to_end_aggregate():
     csr = cs.tl.aggregate_to_cells(
         [(tx.xy, tx.gene_ids)], polys, num_genes=len(tx.gene_names)
     )
+    streamed = cs.tl.aggregate_to_cells(sdata.points["transcripts"], polys)
+    assert streamed.gene_names == tx.gene_names
+    for field in ("indptr", "indices", "data"):
+        cp.testing.assert_array_equal(getattr(streamed, field), getattr(csr, field))
 
     # Cell 0 contains 3 transcripts: 2× GENE_A (gene 0), 1× GENE_B (gene 1)
     # Cell 1 contains 2 transcripts: 1× GENE_C (gene 2), 1× GENE_A (gene 0)

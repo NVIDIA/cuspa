@@ -3,17 +3,33 @@
 
 from __future__ import annotations
 
+import contextlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+
 from .. import _core
+from .._memory import _gpu_free_bytes, release_cached_blocks
 from .._types import (
     Polygons,
     _array_device,
     _array_mod,
     _require_array,
+    _require_stream,
 )
-from ._assign import _as_2d_xy, assign_points
+from ..io import _points, _staging
+from ._assign import (
+    _as_2d_xy,
+    _caller_work,
+    _empty_int32_like,
+    _grid_args,
+    _oom,
+    assign_points,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -22,6 +38,19 @@ if TYPE_CHECKING:
 # Largest non-zero count that int32 indptr and indices can address. Beyond
 # it, aggregate_to_cells switches both to int64, as scipy does.
 _INT32_MAX = 2**31 - 1
+# Batches of row groups that one reduction counts on the device.
+_STAGED_BATCHES = 4
+# Rows of partitions that one reduction counts on the device.
+_PARTITION_ROWS = 1 << 23
+# Device points of a batch however little memory is free: a pool may hold more than
+# it says, and a batch that finds no room is halved.
+_DEVICE_ROWS = 1 << 20
+# Non-zeros from which a merge first returns the cached blocks of earlier ones.
+_LARGE_MERGE = 1 << 29
+
+
+class _HostMemoryError(MemoryError):
+    """Host allocation failure that retrying with smaller GPU batches cannot fix."""
 
 
 @dataclass(slots=True)
@@ -36,6 +65,7 @@ class CSRMatrix:
     indices: Any  # same dtype as indptr [K]  gene ids in CSR column order
     data: Any  # int32[K]  counts
     shape: tuple[int, int]
+    gene_names: list[str] | None = None
 
     @property
     def nnz(self) -> int:
@@ -97,74 +127,54 @@ class CSRMatrix:
         )
 
 
-def _empty_int32_like(ref: Any, n: int) -> Any:
-    mod = _array_mod(ref)
-    if mod == "cupy":
-        import cupy as xp  # type: ignore[import-not-found]
-
-        return xp.empty(n, dtype=xp.int32)
-    if mod == "torch":
-        import torch  # type: ignore[import-not-found]
-
-        return torch.empty(n, dtype=torch.int32, device=ref.device)
-    raise TypeError(f"Cannot auto-allocate int32 buffer for {type(ref)!r}")
-
-
 def _aggregate_one_batch(
     points: Any,
     gene_ids: Any,
     polygons: Polygons,
     num_genes: int,
     *,
-    num_cells: int | None = None,
+    num_cells: int,
     stream: int = 0,
+    bound: int | None = None,
 ) -> CSRMatrix:
-    """Aggregate one device-resident batch into a CSR matrix."""
-    points_xy = _as_2d_xy(points)
-    N = int(points_xy.shape[0])
+    """Aggregate one device-resident batch into a CSR matrix.
 
-    if (
-        isinstance(num_genes, bool)
-        or not isinstance(num_genes, int)
-        or num_genes <= 0
-        or num_genes > 2**31 - 1
-    ):
-        raise ValueError("num_genes must be a positive int32-sized integer")
+    ``bound`` says that every gene id is below it: the ids are then not checked.
+    """
+    y = None
+    if isinstance(points, tuple):
+        points, y = points  # Of a staged read, whose plan fits the polygons.
+    else:
+        points = _as_2d_xy(points)
+        if isinstance(points, np.ndarray):
+            import cupy as cp
+
+            points = cp.asarray(points, dtype=polygons.points_xy.dtype, order="C")
+            gene_ids = cp.asarray(gene_ids, order="C")
+    N = int(points.shape[0])
+
     if N > 2**31 - 1:
         raise OverflowError("aggregate_to_cells supports at most 2^31-1 points")
-    _require_array(
-        gene_ids,
-        "gene_ids",
-        ndim=1,
-        dtype="int32",
-        module=_array_mod(points_xy),
-        device=_array_device(points_xy),
-    )
-
-    if int(gene_ids.shape[0]) != N:
-        raise ValueError(
-            f"gene_ids length ({int(gene_ids.shape[0])}) must equal number of "
-            f"points ({N})"
-        )
-
-    if num_cells is None:
-        num_cells = polygons.num_polygons
-    if isinstance(num_cells, bool) or not isinstance(num_cells, int):
-        raise TypeError("num_cells must be an integer")
-    if num_cells < polygons.num_polygons:
-        raise ValueError("num_cells cannot be smaller than polygons.num_polygons")
-    if num_cells > 2**31 - 1:
-        raise ValueError("num_cells must fit in int32")
-    if N:
+    if N and bound is None:
         max_gene = int(gene_ids.max().item())
         if max_gene >= num_genes:
             raise ValueError(
                 f"gene_ids contains {max_gene}, but num_genes is {num_genes}"
             )
 
-    cell_ids = assign_points(points_xy, polygons, stream=stream)
+    cell_ids = _empty_int32_like(points, N)
+    if y is None:
+        assign_points(points, polygons, out=cell_ids, stream=stream)
+    else:
+        grid = _grid_args(polygons, stream)
+        _core.assign_points(points, *grid, cell_ids, 0, stream, y)
 
     indptr = _empty_int32_like(cell_ids, num_cells + 1)
+    if N == 0:
+        # An empty array names no managed memory, which the kernels take apart.
+        indptr[:] = 0
+        none = _empty_int32_like(cell_ids, 0)
+        return CSRMatrix(indptr, none, none, (num_cells, num_genes))
     indices_scratch = _empty_int32_like(cell_ids, N)
     data_scratch = _empty_int32_like(cell_ids, N)
 
@@ -177,6 +187,7 @@ def _aggregate_one_batch(
             indices_scratch,
             data_scratch,
             stream,
+            num_genes if bound is None else bound,
         )
     )
 
@@ -198,43 +209,366 @@ def _aggregate_one_batch(
     )
 
 
+def _bounded_pairs(batches, coords):
+    import cupy as cp
+
+    for points, genes in batches:
+        xy = _as_2d_xy(points)
+        host = isinstance(xy, np.ndarray)
+        if host:
+            if xy.dtype.kind not in "fiu":
+                raise TypeError("point coordinates must be numeric")
+            if not isinstance(genes, np.ndarray) or genes.dtype != np.int32:
+                raise TypeError("NumPy points require NumPy int32 gene_ids")
+        else:
+            if not isinstance(xy, cp.ndarray) or not isinstance(genes, cp.ndarray):
+                raise TypeError("expected a pair of NumPy or CuPy arrays")
+            _require_array(
+                genes,
+                "gene_ids",
+                ndim=1,
+                dtype="int32",
+                module="cupy",
+                device=_array_device(coords),
+            )
+            if not xy.flags.c_contiguous:
+                raise ValueError("points must be C-contiguous")
+        if genes.shape != (len(xy),):
+            raise ValueError("gene_ids length must equal number of points")
+        free = _gpu_free_bytes(cp)
+        rows = free // 128
+        rows = max(1, min(rows, 1 << 20)) if host else max(_DEVICE_ROWS, rows)
+        rows = min(_INT32_MAX, rows)
+        for start in range(0, max(1, len(xy)), rows):
+            yield xy[start : start + rows], genes[start : start + rows], free
+        # Release the batch before the caller's iterable makes the next.
+        del points, genes, xy
+
+
+def _host_csr(shape, first, replay):
+    """Plan exact row/column positions, then fill their counts in host memory."""
+    plan = _core.HostCSRPlan(*shape)
+    saved = []
+    for cells, genes, values in first:
+        plan.mark(cells, genes)
+        if replay is None:
+            saved.append((cells, genes, values))
+    nnz = plan.nnz()
+    dtype = np.int64 if nnz > _INT32_MAX else np.int32
+    counts = CSRMatrix(
+        np.empty(shape[0] + 1, dtype),
+        np.empty(nnz, dtype),
+        np.zeros(nnz, np.int32),
+        shape,
+    )
+    plan.layout(counts.indptr, counts.indices)
+    for cells, genes, values in saved if replay is None else replay():
+        plan.add(cells, genes, counts.data, values)
+    if replay is not None and nnz and counts.data.min() == 0:
+        raise ValueError("observed cell/gene pairs changed between aggregation passes")
+    return counts
+
+
+def _fold(runs, stream, *, every=False):
+    """Merge the last CSR runs while they are of similar size, or all of them.
+
+    As in a binary counter, so that an entry is rewritten a logarithmic number
+    of times instead of once per batch.
+    """
+    while len(runs) > 1 and (every or runs[-2].nnz <= 2 * runs[-1].nnz):
+        a, b = sorted(runs[-2:], key=lambda run: -run.nnz)
+        if b.nnz > _INT32_MAX:
+            # A merge takes int64 indices on its first side only.
+            raise MemoryError("count matrix too large to merge on the device")
+        if a.nnz + b.nnz >= _LARGE_MERGE:
+            # Each merge outgrows the blocks the last one freed, so they pile up.
+            release_cached_blocks()
+        runs[-2:] = [_merge_csr(a, b, stream=stream)]
+
+
+def _finish(runs, names, rank, num_genes, stream):
+    """Merge the last runs, and put the columns in the order of ``rank``."""
+    import cupy as cp
+
+    _fold(runs, stream, every=True)
+    if num_genes is not None and num_genes != len(names):
+        raise ValueError("num_genes differs from the table's gene vocabulary")
+    arrays = runs[0].indptr, runs[0].indices, runs[0].data
+    if runs[0].nnz:
+        _core.sort_csr_rows(*arrays, cp.asarray(rank), len(names), stream)
+    return arrays
+
+
+@contextlib.contextmanager
+def _host_memory():
+    """Say that it is the host that has no room: no other step needs less."""
+    try:
+        yield
+    except MemoryError as exc:
+        raise _HostMemoryError(str(exc)) from exc
+
+
+def _host_outputs(arrays):
+    """Every reader needs the same final CSR buffers, regardless of batch size."""
+    with _host_memory():
+        return [np.empty(a.shape, a.dtype) for a in arrays]
+
+
+def _staged_host(plan, count, num_genes, num_cells, batches):
+    """Count the row groups of ``plan`` into a matrix in host memory, in three reads.
+
+    The gene column is read first: the names of the genes, as of
+    :meth:`~cuspa.io._staging.Stage.genes`, are the columns, which they take as
+    ids. One read of the table marks the cell and gene pairs that occur, which
+    sizes the matrix, and one adds their counts, on a thread of its own while
+    the device counts ``batches`` at a time.
+    """
+    import cupy as cp
+
+    only = plan._replace(columns={"gene": plan.columns["gene"]})
+    with _staging.Stage(only, cp, names=_staging.NameTable()) as stage:
+        for (codes,), parts in stage.columns():
+            stage.gene_ids(codes, parts, codes)
+        genes = stage.genes()[0]
+    if num_genes is not None and num_genes != len(genes):
+        raise ValueError("num_genes differs from the table's gene vocabulary")
+    shape = num_cells, len(genes)
+    matrix = _core.HostCSRPlan(*shape)
+    names = _staging.NameTable(genes)
+
+    def size():
+        """Size the matrix from its marks; a worker lists its entries meanwhile."""
+        with _host_memory():
+            nnz = matrix.nnz()
+            dtype = np.int64 if nnz > _INT32_MAX else np.int32
+            arrays = np.empty(num_cells + 1, dtype), np.empty(nnz, dtype)
+            data = np.zeros(nnz, np.int32)
+        stage.submit(matrix.layout, *arrays)
+        return CSRMatrix(*arrays, data, shape, genes)
+
+    def record(sized, copies):
+        """Mark the entries of a CSR run, or add them to the sized matrix."""
+        try:
+            for _, _, done in copies:
+                done.synchronize()
+            indptr, indices, *values = (block for block, _, _ in copies)
+            with _host_memory():
+                if sized is None:
+                    matrix.mark_csr(indptr, indices)
+                else:
+                    matrix.add_csr(indptr, indices, sized.result().data, *values)
+        finally:
+            for _, slot, _ in copies:
+                stage.free.put(slot)
+
+    # Any array of a run fits a slot: it has an entry per cell or per row.
+    room = {"least_bytes": 4 * (num_cells + 1)}
+    with (
+        _staging.Stage(plan, cp, names=names, **room) as stage,
+        ThreadPoolExecutor(1) as host,
+    ):
+        for marked in range(2):
+            # The thread sizes the matrix while the read of the counts starts.
+            sized = host.submit(size) if marked else None
+            tasks = []
+            for (x, y, codes), parts in stage.columns(batches):
+                stage.gene_ids(codes, parts, codes)
+                run = count((x, y), codes, max(1, len(genes)))
+                if not run.nnz:
+                    continue
+                # Two runs at most hold slots, as many as the batches leave.
+                while len(tasks) >= 2:
+                    tasks.pop(0).result()
+                arrays = (run.indptr, run.indices, run.data)[: 2 + marked]
+                copies = [stage.fetch(array) for array in arrays]
+                tasks.append(host.submit(record, sized, copies))
+                del run, arrays
+            # Any other name has a later id, and no row had it at first.
+            if len(names) > len(genes) and bool(
+                stage._seen[len(genes) : len(names)].any()
+            ):
+                raise _staging.Unreadable("genes changed between the reads")
+            for task in tasks:
+                task.result()
+        counts = sized.result()
+        with _host_memory():
+            stage.wait()
+    if counts.nnz and counts.data.min() == 0:
+        raise ValueError("observed cell/gene pairs changed between aggregation passes")
+    return counts
+
+
+def _aggregate_staged(plan, polygons, num_genes, num_cells, stream):
+    """Aggregate Parquet row groups that worker threads decode ahead of the GPU.
+
+    On the device, gene ids are given while reading, so the table is decoded
+    once, and at the end the columns are put in the order of
+    :meth:`~cuspa.io._staging.Stage.genes`. :func:`_staged_host` counts a matrix
+    that outgrows it.
+    """
+    import cupy as cp
+
+    coords = polygons.points_xy
+    queue = cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null
+
+    def count(points, codes, bound):
+        """Count a batch on the device: a CSR run over ids of genes below ``bound``."""
+        return _aggregate_one_batch(
+            points,
+            codes,
+            polygons,
+            _INT32_MAX,
+            num_cells=num_cells,
+            stream=stream,
+            bound=bound,
+        )
+
+    def on_device():
+        """Merge the runs of the batches on the device; return the matrix."""
+        runs = []
+        with _staging.Stage(plan, cp, names=_staging.NameTable()) as stage:
+            for (x, y, codes), parts in stage.columns(_STAGED_BATCHES):
+                stage.gene_ids(codes, parts, codes)
+                runs.append(count((x, y), codes, max(1, len(stage._names))))
+                _fold(runs, stream)
+            genes, rank = stage.genes()
+            arrays = _finish(runs, genes, rank, num_genes, stream)
+            hosts = _host_outputs(arrays)
+            for device, host in zip(arrays, hosts, strict=True):
+                stage.download(device, host)
+            stage.wait()
+        return CSRMatrix(*hosts, (num_cells, len(genes)), genes)
+
+    with coords.device, queue:
+        host = partial(_staged_host, plan, count, num_genes, num_cells)
+        # Two batches give the host denser runs than one, for twice the room.
+        for step in (on_device, partial(host, 2), partial(host, 1)):
+            try:
+                return step()
+            except _HostMemoryError:
+                raise
+            except MemoryError as error:
+                error.__traceback__ = None  # Its frames hold the memory of the step.
+        raise MemoryError("insufficient memory for the count matrix of staged batches")
+
+
+def _aggregate_partitions(
+    frame, gene_column, polygons, num_genes, *, columns, num_cells, stream
+):
+    """Aggregate a Dask frame by partition, computing each once.
+
+    The genes are numbered as the partitions name them, and the columns are put in
+    order at the end, as in :func:`_aggregate_staged`.
+    """
+    import cupy as cp
+
+    from ..io._spatialdata import _encoded, _Names, _renumbered
+
+    coords = polygons.points_xy
+    queue = cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null
+    found, runs, held = _Names(), [], []
+
+    def count():
+        """Count the partitions held on the device, and merge the counts."""
+        rows = sum(len(ids) for _, ids in held)
+        xy, ids = cp.empty((rows, 2), coords.dtype), cp.empty(rows, cp.int32)
+        stop = 0
+        for part, codes in held:
+            start, stop = stop, stop + len(codes)
+            xy[start:stop].set(part)
+            ids[start:stop].set(codes)
+        held.clear()
+        runs.append(
+            _aggregate_one_batch(
+                xy,
+                ids,
+                polygons,
+                _INT32_MAX,
+                num_cells=num_cells,
+                stream=stream,
+                bound=max(1, len(found)),
+            )
+        )
+        _fold(runs, stream)
+
+    encode = partial(_encoded, gene_column=gene_column, dtype=np.dtype(coords.dtype))
+    with coords.device, queue:
+        for xy, codes, genes in _points._partitions(frame, columns, encode):
+            codes = _renumbered(codes, found.add(*genes))
+            for start in range(0, len(xy), _PARTITION_ROWS):
+                rows = slice(start, start + _PARTITION_ROWS)
+                held.append((xy[rows], codes[rows]))
+                if sum(len(ids) for _, ids in held) >= _PARTITION_ROWS:
+                    count()
+        if held or not runs:
+            count()
+        names, places = found.finish()
+        arrays = _finish(runs, names, places, num_genes, stream)
+        hosts = _host_outputs(arrays)
+        for array, host in zip(arrays, hosts, strict=True):
+            array.get(out=host)
+    names = [str(name) for name in names]
+    return CSRMatrix(*hosts, (num_cells, len(names)), names)
+
+
+def _count_records(csr):
+    """Download bounded, already coalesced (cell, gene, count) triples."""
+    ptr = csr.indptr.get()
+    for start in range(0, csr.nnz, 1 << 20):
+        end = min(start + (1 << 20), csr.nnz)
+        cells = (
+            np.searchsorted(ptr, np.arange(start, end, dtype=np.int64), side="right")
+            - 1
+        )
+        yield (
+            cells.astype(np.int32),
+            csr.indices[start:end].get().astype(np.int32, copy=False),
+            csr.data[start:end].get(),
+        )
+
+
 def aggregate_to_cells(
-    batches: Iterable[tuple[Any, Any]],
+    batches: Iterable[Any],
     polygons: Polygons,
-    num_genes: int,
+    num_genes: int | None = None,
     *,
+    gene_column: str = "feature_name",
     num_cells: int | None = None,
     stream: int = 0,
 ) -> CSRMatrix:
-    """Aggregate transcript batches into one GPU-resident ``(cells × genes)`` CSR.
+    """Aggregate transcript batches into one ``(cells × genes)`` CSR.
 
-    Each batch is a ``(points, gene_ids)`` pair of CuPy arrays. Batches are
-    consumed one at a time; this function does not read files or choose a batch
-    size. The returned CSR has sorted, duplicate-free ``int32`` data.
+    Each batch is a ``(points, gene_ids)`` pair of NumPy or CuPy arrays. Batches are
+    sized for GPU memory. A points frame supplies ``num_genes`` and ``gene_names``.
+    The returned CSR has sorted, duplicate-free ``int32`` data.
     ``indptr`` and ``indices`` are ``int32``, or ``int64`` once the result has
     more than ``2**31 - 1`` non-zeros.
 
     Parameters
     ----------
     batches
-        Iterable of ``(points, gene_ids)`` CuPy CUDA-array pairs. The iterable
+        Iterable of NumPy or CuPy ``(points, int32 gene_ids)`` pairs. The iterable
         is consumed one batch at a time; earlier point and gene-id arrays are
         not retained after their sparse contribution is merged.
+        Also accepts a SpatialData or pandas points frame, or an Arrow Dataset
+        with x/y (or x_location/y_location) and a string gene column.
     polygons
         Cell polygons shared by every batch.
     num_genes
         Number of gene columns in the output matrix.
+    gene_column
+        Frame column whose values identify genes.
     num_cells
         Output row count. Defaults to ``polygons.num_polygons``.
     stream
-        CUDA stream handle for native kernels. ``0`` means the default stream.
-        The corresponding CuPy stream must also be current because buffer
-        copies and merge buffers use CuPy's current stream.
+        CUDA stream handle for transfers, kernels, and merges. Defaults to stream 0.
 
     Returns
     -------
     CSRMatrix
-        Sparse count matrix across all batches, stored on the GPU.
+        NumPy batches, points frames and Arrow datasets return a NumPy-backed
+        CSR. CuPy batches return a CuPy-backed CSR when the reduction fits in
+        GPU memory and a NumPy-backed CSR when it must finish in host memory.
 
     Raises
     ------
@@ -246,40 +580,214 @@ def aggregate_to_cells(
     -----
     Batches are merged with exact integer arithmetic, so counts are never
     rounded.
+
+    Where the files allow, points in Parquet files with a gene column of text
+    or of categories, also under one row filter or with x and y scaled, are decoded by row
+    group on worker threads, their gene ids from the dictionary codes of
+    each row group. A matrix that outgrows the device is summed in host memory.
     """
-    iterator = iter(batches)
-    try:
-        points, gene_ids = next(iterator)
-    except StopIteration as exc:
-        raise ValueError("batches must contain at least one transcript batch") from exc
+    import cupy as cp
 
-    accumulator = _aggregate_one_batch(
-        points,
-        gene_ids,
-        polygons,
-        num_genes,
-        num_cells=num_cells,
-        stream=stream,
-    )
-    if _array_mod(accumulator.data) != "cupy":
-        raise TypeError("aggregate_to_cells currently requires CuPy batches")
+    coords = polygons.points_xy
+    if not isinstance(coords, cp.ndarray):
+        raise TypeError("aggregate_to_cells requires CuPy polygons")
+    _require_stream(stream)
+    if num_cells is None:
+        num_cells = polygons.num_polygons
+    if isinstance(num_cells, bool) or not isinstance(num_cells, int):
+        raise TypeError("num_cells must be an integer")
+    if num_cells < polygons.num_polygons:
+        raise ValueError("num_cells cannot be smaller than polygons.num_polygons")
+    if num_cells > 2**31 - 1:
+        raise ValueError("num_cells must fit in int32")
 
-    for points, gene_ids in iterator:
-        partial = _aggregate_one_batch(
-            points,
-            gene_ids,
-            polygons,
-            num_genes,
-            num_cells=num_cells,
-            stream=stream,
+    names = replay = None
+    frame = hasattr(batches, "iloc") or _points._is_dask(batches)
+    tabular = frame or callable(getattr(batches, "scanner", None))
+    if num_genes is not None or not tabular:
+        if (
+            isinstance(num_genes, bool)
+            or not isinstance(num_genes, int)
+            or num_genes < 0
+            or num_genes > 2**31 - 1
+        ):
+            raise ValueError("num_genes must be a non-negative int32-sized integer")
+
+    if tabular:
+        from ..io._spatialdata import _transcript_source
+
+        # A coordinate can also supply the gene labels. Select each column once.
+        columns = tuple(dict.fromkeys(("x", "y", gene_column)))
+        batches = _points._settled(batches, columns)
+        if frame and gene_column not in batches.columns:
+            raise ValueError(f"points must contain gene column {gene_column!r}")
+        # Parquet-backed points are read by row group where a plan says how,
+        # into a matrix that the device can address.
+        plan = _points._row_groups(batches, gene_column)
+        if plan is not None and plan.gene and plan.rows:
+            try:
+                return _aggregate_staged(plan, polygons, num_genes, num_cells, stream)
+            except _HostMemoryError as error:
+                raise MemoryError(str(error)) from error
+            except (MemoryError, _staging.Unreadable):
+                del plan  # Release the filter masks before the bounded read.
+        # A read by row group that gave up leaves little hope for another on the device.
+        elif _points._is_dask(batches) and {"x", "y"} <= set(batches.columns):
+            try:
+                return _aggregate_partitions(
+                    batches,
+                    gene_column,
+                    polygons,
+                    num_genes,
+                    columns=columns,
+                    num_cells=num_cells,
+                    stream=stream,
+                )
+            except _HostMemoryError as error:
+                raise MemoryError(str(error)) from error
+            except (MemoryError, RuntimeError) as error:
+                if not _oom(error):
+                    raise
+                error.__traceback__ = None  # Its frames hold the memory of the step.
+        replay, names = _transcript_source(batches, gene_column, coords.dtype)
+        if num_genes is not None and num_genes != len(names):
+            raise ValueError("num_genes differs from the table's gene vocabulary")
+        num_genes = len(names)
+        if num_genes > 2**31 - 1:
+            raise ValueError("num_genes must be a non-negative int32-sized integer")
+        source = replay()
+    else:
+        source = iter(batches)
+
+    def aggregate(points, ids):
+        return _aggregate_one_batch(
+            points, ids, polygons, num_genes, num_cells=num_cells, stream=stream
         )
-        if _array_mod(partial.data) != "cupy":
-            raise TypeError("all aggregate_to_cells batches must be CuPy arrays")
-        updated = _merge_csr(accumulator, partial, stream=stream)
-        del accumulator, partial
-        accumulator = updated
 
-    return accumulator
+    queue = cp.cuda.ExternalStream(stream) if stream else cp.cuda.Stream.null
+    with coords.device:
+        # The current stream may still compute the batches that the caller made.
+        queue.wait_event(_caller_work(cp))
+    with coords.device, queue:
+        # Keep the first batch for iterables that can only be consumed once.
+        first = next(source, None)
+        if first is None:
+            if names is None:
+                raise ValueError("batches must contain at least one transcript batch")
+            first = (np.empty((0, 2), coords.dtype), np.empty(0, np.int32))
+        points, ids = first  # Once: a pair may be an iterator.
+        host_result = isinstance(points, np.ndarray)
+        # The iterator of a tuple lets go of it at its end, and chain() does not.
+        first = iter(((points, ids),))
+        del points, ids
+        bounded = _bounded_pairs(chain(first, source), coords)
+        shape = (num_cells, num_genes)
+
+        prior = accumulator = None
+        rows = 0
+        for batch in chain(bounded, (None,)):
+            chunk = None
+            try:
+                if batch is not None:
+                    points, ids, free = batch
+                    if accumulator is not None:
+                        csr_bytes = 12 * (prior or accumulator).nnz + 16 * (
+                            num_cells + 1
+                        )
+                        capacity = min(1 << 25, _INT32_MAX, (free - csr_bytes) // 64)
+                        if rows + len(points) > capacity:
+                            prior = _merge_csr(prior, accumulator, stream=stream)
+                            accumulator, rows = None, 0
+                    chunk = aggregate(points, ids)
+                    accumulator = _merge_csr(accumulator, chunk, stream=stream)
+                    del chunk
+                    rows += len(points)
+                    del batch, points, ids
+                    continue
+                counts = _merge_csr(prior, accumulator, stream=stream)
+            except (MemoryError, RuntimeError) as error:
+                if not _oom(error):
+                    raise
+                break
+            if host_result:
+                return CSRMatrix(
+                    counts.indptr.get(),
+                    counts.indices.get(),
+                    counts.data.get(),
+                    shape,
+                    names,
+                )
+            return counts
+
+        # A list can hold one-shot pairs. Check its stored items only when a
+        # second pass is needed, without consuming another iterator.
+        if isinstance(batches, (list, tuple)) and all(
+            isinstance(batches[i], (list, tuple)) for i in range(len(batches))
+        ):
+            replay = partial(iter, batches)
+
+        def labels(points, ids):
+            if isinstance(points, np.ndarray):
+                points = cp.asarray(points, dtype=coords.dtype, order="C")
+            cells = assign_points(points, polygons, stream=stream)
+            if isinstance(cells, np.ndarray):
+                # The producer may reuse its arrays while we retain these ids.
+                genes = (
+                    ids.copy(order="C") if isinstance(ids, np.ndarray) else ids.get()
+                )
+                return cells, genes, None
+            # Group writes to the same host CSR rows while the labels are on the GPU.
+            order = cells.argsort()
+            return cells[order].get(), cp.asarray(ids)[order].get(), None
+
+        def parts(bounded, *, coalesce=False):
+            for points, ids, free in bounded:
+                # Save compact counts for a one-shot source when possible.
+                # A smaller batch cannot shrink the CSR's per-cell offsets.
+                if coalesce and 4 * (num_cells + 1) <= free:
+                    try:
+                        block = aggregate(points, ids)
+                    except (MemoryError, RuntimeError) as error:
+                        if not _oom(error):
+                            raise
+                    else:
+                        del points, ids
+                        yield from _count_records(block)
+                        del block
+                        continue
+                try:
+                    partial = labels(points, ids)
+                except (MemoryError, RuntimeError) as error:
+                    if not _oom(error) or len(points) <= 1:
+                        raise
+                else:
+                    del points, ids
+                    yield partial
+                    del partial
+                    continue
+                mid = len(points) // 2
+                yield from parts(
+                    ((points[:mid], ids[:mid], 0), (points[mid:], ids[mid:], 0))
+                )
+
+        def repeat():
+            return parts(_bounded_pairs(replay(), coords))
+
+        # Transfer completed reductions before the next GPU batch. The failing
+        # operation did not change its inputs; retry only an unfinished batch.
+        if batch is not None and chunk is None:
+            bounded = chain(iter((batch,)), bounded)
+        retained = [p for p in (prior, accumulator, chunk) if p is not None]
+        prior = accumulator = chunk = batch = points = ids = None
+
+        def remaining():
+            while retained:
+                yield from _count_records(retained.pop())
+            yield from parts(bounded, coalesce=replay is None)
+
+        counts = _host_csr(shape, remaining(), repeat if replay else None)
+    counts.gene_names = names
+    return counts
 
 
 def _index_dtype(nnz: int, current: Any) -> Any:
@@ -291,7 +799,7 @@ def _index_dtype(nnz: int, current: Any) -> Any:
     return cp.int32
 
 
-def _merge_csr(a: CSRMatrix, b: CSRMatrix, *, stream: int = 0) -> CSRMatrix:
+def _merge_csr(a: CSRMatrix | None, b: CSRMatrix, *, stream: int = 0) -> CSRMatrix:
     """Return the exact sum of two canonical CuPy CSR matrices.
 
     ``a`` is the accumulator, with ``int32`` or ``int64`` indices; ``b`` is a
@@ -302,8 +810,15 @@ def _merge_csr(a: CSRMatrix, b: CSRMatrix, *, stream: int = 0) -> CSRMatrix:
     """
     import cupy as cp  # type: ignore[import-not-found]
 
+    if a is None:
+        return b
     if a.shape != b.shape:
         raise ValueError(f"cannot merge CSR shapes {a.shape} and {b.shape}")
+    # An empty array names no managed memory, which the kernels take apart.
+    if not b.nnz:
+        return a
+    if not a.nnz:
+        return b
 
     # One bit per B entry plus one popcount per 32 entries; see the kernels.
     num_words = (b.nnz + 31) // 32

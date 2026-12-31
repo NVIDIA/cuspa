@@ -14,14 +14,14 @@ namespace nb = nanobind;
 
 namespace cuspa {
 
-template <typename Device>
-std::int64_t aggregate_to_cells_entry(DeviceArray<Device> cell_ids,
-                                      DeviceArray<Device> gene_ids,
+std::int64_t aggregate_to_cells_entry(DeviceArray cell_ids,
+                                      DeviceArray gene_ids,
                                       std::int32_t num_cells,
-                                      DeviceArray<Device> out_indptr,
-                                      DeviceArray<Device> out_indices_scratch,
-                                      DeviceArray<Device> out_data_scratch,
-                                      std::uintptr_t stream_handle) {
+                                      DeviceArray out_indptr,
+                                      DeviceArray out_indices_scratch,
+                                      DeviceArray out_data_scratch,
+                                      std::uintptr_t stream_handle,
+                                      std::int32_t num_genes) {
   _require_1d(cell_ids, "cell_ids");
   _require_1d(gene_ids, "gene_ids");
   _require_1d(out_indptr, "out_indptr");
@@ -40,10 +40,10 @@ std::int64_t aggregate_to_cells_entry(DeviceArray<Device> cell_ids,
   if (static_cast<std::int64_t>(gene_ids.shape(0)) != N) {
     throw std::invalid_argument("cell_ids and gene_ids must have the same length");
   }
-  if (num_cells < 0) {
-    throw std::invalid_argument("num_cells must be non-negative");
+  if (num_cells < 0 || num_genes < 0) {
+    throw std::invalid_argument("num_cells and num_genes must be non-negative");
   }
-  if (static_cast<std::int64_t>(out_indptr.shape(0)) != num_cells + 1) {
+  if (static_cast<std::int64_t>(out_indptr.shape(0)) != static_cast<std::int64_t>(num_cells) + 1) {
     throw std::invalid_argument("out_indptr must have length num_cells + 1");
   }
   if (static_cast<std::int64_t>(out_indices_scratch.shape(0)) < N ||
@@ -57,6 +57,7 @@ std::int64_t aggregate_to_cells_entry(DeviceArray<Device> cell_ids,
                                 static_cast<std::int32_t const*>(gene_ids.data()),
                                 N,
                                 num_cells,
+                                num_genes,
                                 static_cast<std::int32_t*>(out_indptr.data()),
                                 static_cast<std::int32_t*>(out_indices_scratch.data()),
                                 static_cast<std::int32_t*>(out_data_scratch.data()),
@@ -65,9 +66,8 @@ std::int64_t aggregate_to_cells_entry(DeviceArray<Device> cell_ids,
 
 // The accumulated CSR and the merge output use int32 or int64 for indptr and
 // indices; a batch CSR is always int32.
-template <typename Device>
-static bool _is_int64_index(DeviceArray<Device> const& indptr,
-                            DeviceArray<Device> const& indices,
+static bool _is_int64_index(DeviceArray const& indptr,
+                            DeviceArray const& indices,
                             char const* name) {
   auto const dt = indptr.dtype();
   if (dt != nb::dtype<std::int32_t>() && dt != nb::dtype<std::int64_t>())
@@ -78,12 +78,11 @@ static bool _is_int64_index(DeviceArray<Device> const& indptr,
 }
 
 // Shared validation for the two CSR-merge entry points. Returns num_rows.
-template <typename Device>
-std::int32_t _require_csr_pair(DeviceArray<Device> const& a_indptr,
-                               DeviceArray<Device> const& a_indices,
-                               DeviceArray<Device> const& b_indptr,
-                               DeviceArray<Device> const& b_indices,
-                               DeviceArray<Device> const& rank_scratch) {
+std::int32_t _require_csr_pair(DeviceArray const& a_indptr,
+                               DeviceArray const& a_indices,
+                               DeviceArray const& b_indptr,
+                               DeviceArray const& b_indices,
+                               DeviceArray const& rank_scratch) {
   _require_1d(a_indptr, "a_indptr");
   _require_1d(a_indices, "a_indices");
   _require_1d(b_indptr, "b_indptr");
@@ -103,12 +102,11 @@ std::int32_t _require_csr_pair(DeviceArray<Device> const& a_indptr,
   return _checked_int32_size(a_indptr.shape(0) - 1, "num_rows");
 }
 
-template <typename Device>
-std::int64_t merge_csr_count_entry(DeviceArray<Device> a_indptr,
-                                   DeviceArray<Device> a_indices,
-                                   DeviceArray<Device> b_indptr,
-                                   DeviceArray<Device> b_indices,
-                                   DeviceArray<Device> out_rank_scratch,
+std::int64_t merge_csr_count_entry(DeviceArray a_indptr,
+                                   DeviceArray a_indices,
+                                   DeviceArray b_indptr,
+                                   DeviceArray b_indices,
+                                   DeviceArray out_rank_scratch,
                                    std::uintptr_t stream_handle) {
   auto const num_rows =
       _require_csr_pair(a_indptr, a_indices, b_indptr, b_indices, out_rank_scratch);
@@ -134,17 +132,16 @@ std::int64_t merge_csr_count_entry(DeviceArray<Device> a_indptr,
              static_cast<std::int32_t const*>(a_indices.data()));
 }
 
-template <typename Device>
-void merge_csr_fill_entry(DeviceArray<Device> a_indptr,
-                          DeviceArray<Device> a_indices,
-                          DeviceArray<Device> a_data,
-                          DeviceArray<Device> b_indptr,
-                          DeviceArray<Device> b_indices,
-                          DeviceArray<Device> b_data,
-                          DeviceArray<Device> rank_scratch,
-                          DeviceArray<Device> out_indptr,
-                          DeviceArray<Device> out_indices,
-                          DeviceArray<Device> out_data,
+void merge_csr_fill_entry(DeviceArray a_indptr,
+                          DeviceArray a_indices,
+                          DeviceArray a_data,
+                          DeviceArray b_indptr,
+                          DeviceArray b_indices,
+                          DeviceArray b_data,
+                          DeviceArray rank_scratch,
+                          DeviceArray out_indptr,
+                          DeviceArray out_indices,
+                          DeviceArray out_data,
                           std::uintptr_t stream_handle) {
   auto const num_rows = _require_csr_pair(a_indptr, a_indices, b_indptr, b_indices, rank_scratch);
   auto const a_int64  = _is_int64_index(a_indptr, a_indices, "a");
@@ -213,22 +210,25 @@ void merge_csr_fill_entry(DeviceArray<Device> a_indptr,
   }
 }
 
-template <typename Device>
-void bind_aggregate_device(nb::module_& m) {
+void bind_aggregate_ops(nb::module_& m) {
   m.def("aggregate_to_cells",
-        &cuspa::aggregate_to_cells_entry<Device>,
+        &cuspa::aggregate_to_cells_entry,
+        nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("cell_ids"),
         nb::arg("gene_ids"),
         nb::arg("num_cells"),
         nb::arg("out_indptr"),
         nb::arg("out_indices_scratch"),
         nb::arg("out_data_scratch"),
-        nb::arg("stream") = std::uintptr_t{0},
+        nb::arg("stream")    = std::uintptr_t{0},
+        nb::arg("num_genes") = std::int32_t{0},
         "Build a CSR count matrix over (cell_id, gene_id) pairs. Returns K, "
         "the number of unique (cell, gene) pairs — caller slices the scratch "
-        "buffers to [:K] to get the CSR indices/data arrays.");
+        "buffers to [:K] to get the CSR indices/data arrays. A positive "
+        "num_genes bounds the gene ids and shortens the sort.");
   m.def("merge_csr_count",
-        &cuspa::merge_csr_count_entry<Device>,
+        &cuspa::merge_csr_count_entry,
+        nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("a_indptr"),
         nb::arg("a_indices"),
         nb::arg("b_indptr"),
@@ -240,7 +240,8 @@ void bind_aggregate_device(nb::module_& m) {
         "Fills out_rank_scratch, sized 2 * ceil(nnz_b / 32) + 1, and returns the result's number "
         "of non-zeros.");
   m.def("merge_csr_fill",
-        &cuspa::merge_csr_fill_entry<Device>,
+        &cuspa::merge_csr_fill_entry,
+        nb::call_guard<nb::gil_scoped_release>(),
         nb::arg("a_indptr"),
         nb::arg("a_indices"),
         nb::arg("a_data"),
@@ -254,11 +255,6 @@ void bind_aggregate_device(nb::module_& m) {
         nb::arg("stream") = std::uintptr_t{0},
         "Second pass of merge_csr_count: writes the canonical sum. Raises "
         "OverflowError if a count exceeds 2^31-1.");
-}
-
-void bind_aggregate_ops(nb::module_& m) {
-  bind_aggregate_device<nb::device::cuda>(m);
-  bind_aggregate_device<nb::device::cuda_managed>(m);
 }
 
 }  // namespace cuspa

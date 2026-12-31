@@ -58,6 +58,7 @@ build-*/
 # Editors / IDE
 .vscode/
 .claude
+AGENTS.md
 .idea/
 *.swp
 *.swo

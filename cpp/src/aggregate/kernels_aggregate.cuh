@@ -19,66 +19,79 @@ namespace cuspa {
 // --- Aggregation: (cell_id, gene_id) pairs → sparse CSR counts -------------
 //
 // Strategy:
-//   1. Pack each (cell_id, gene_id) into a uint64 key. Invalid assignments
-//      (cell_id < 0) get UINT64_MAX as sentinel so they sort to the end and
-//      drop out of the RLE result.
-//   2. CUB radix-sort keys (ascending) → groups identical (cell, gene) pairs.
-//   3. CUB run-length encode → unique keys + counts. A trailing sentinel run
-//      (if any) is stripped.
-//   4. Unpack unique keys back into sorted cell_ids + gene_ids. gene_ids and
-//      counts are already in CSR column order (sorted within each cell).
-//   5. Build indptr by lower_bound: indptr[c] = first index where
-//      unique_cells[idx] >= c.  Runs in one kernel, num_cells+1 threads.
+//   1. Pack each (cell_id, gene_id) into a KeyT (uint32 when key_bits <= 32,
+//      else uint64), cell above gene, using only the bits both ranges need.
+//      Invalid assignments (a negative or out-of-range id) get the key of cell
+//      `num_cells`, one past the last row, so they sort to the end and drop
+//      out of the RLE result.
+//   2. CUB radix-sort the used key bits (ascending) into a DoubleBuffer →
+//      groups identical (cell, gene) pairs. Narrow keys take fewer radix passes.
+//   3. CUB run-length encode → unique keys in the alternate buffer + counts
+//      directly into out_data. A trailing sentinel run (if any) is stripped on
+//      the GPU so only one D2H sync is needed.
+//   4. Unpack unique keys into out_indices (gene_ids).
+//   5. Build indptr by lower_bound directly on unique_keys using
+//      (cell << gene_bits). Runs in one kernel, num_cells+1 threads.
 
-constexpr std::uint64_t CS_SENTINEL_KEY = ~std::uint64_t{0};
-
+template <typename KeyT>
 __global__ void build_pair_keys_kernel(std::int32_t const* cell_ids,
                                        std::int32_t const* gene_ids,
                                        std::int64_t N,
-                                       std::uint64_t* keys) {
+                                       std::int32_t num_cells,
+                                       std::int32_t num_genes,
+                                       int gene_bits,
+                                       KeyT sentinel,
+                                       KeyT* keys) {
   auto const i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= N)
     return;
-  auto const c = cell_ids[i];
-  if (c < 0) {
-    keys[i] = CS_SENTINEL_KEY;
+  auto const c        = cell_ids[i];
+  auto const g_signed = gene_ids[i];
+  auto const g        = static_cast<std::uint32_t>(g_signed);
+  bool const bad_gene =
+      (g_signed < 0) || (num_genes > 0 && g >= static_cast<std::uint32_t>(num_genes));
+  if (c < 0 || c >= num_cells || bad_gene) {
+    keys[i] = sentinel;
     return;
   }
-  auto const g = gene_ids[i];
-  // Treat negative gene IDs as unassigned.
-  if (g < 0) {
-    keys[i] = CS_SENTINEL_KEY;
-    return;
-  }
-  keys[i] = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(c)) << 32) |
-            static_cast<std::uint64_t>(static_cast<std::uint32_t>(g));
+  keys[i] = (static_cast<KeyT>(c) << gene_bits) | static_cast<KeyT>(g);
 }
 
-__global__ void decode_unique_keys_kernel(std::uint64_t const* unique_keys,
-                                          std::int64_t K,
-                                          std::int32_t* out_cells,
-                                          std::int32_t* out_genes) {
+template <typename KeyT>
+__global__ void strip_sentinel_run_kernel(KeyT const* unique_keys,
+                                          KeyT sentinel,
+                                          std::int64_t* num_runs) {
+  auto const k = *num_runs;
+  if (k > 0 && unique_keys[k - 1] == sentinel)
+    *num_runs = k - 1;
+}
+
+template <typename KeyT>
+__global__ void decode_unique_genes_kernel(KeyT const* unique_keys,
+                                           std::int64_t K,
+                                           KeyT gene_mask,
+                                           std::int32_t* out_genes) {
   auto const i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= K)
     return;
-  std::uint64_t const k = unique_keys[i];
-  out_cells[i]          = static_cast<std::int32_t>(k >> 32);
-  out_genes[i]          = static_cast<std::int32_t>(k & 0xFFFFFFFFu);
+  out_genes[i] = static_cast<std::int32_t>(unique_keys[i] & gene_mask);
 }
 
-__global__ void lower_bound_indptr_kernel(std::int32_t const* sorted_cells,
+template <typename KeyT>
+__global__ void lower_bound_indptr_kernel(KeyT const* unique_keys,
                                           std::int64_t K,
                                           std::int32_t num_cells,
+                                          int gene_bits,
                                           std::int32_t* indptr /* size num_cells+1 */) {
   auto const c = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (c > num_cells)
     return;
-  // Find first index into sorted_cells where sorted_cells[idx] >= c.
+  // Find first index into unique_keys where key >= (c << gene_bits).
   std::int64_t lo = 0, hi = K;
-  std::int32_t const target = static_cast<std::int32_t>(c);
+  KeyT const target = static_cast<KeyT>(c) << gene_bits;
   while (lo < hi) {
     auto const mid = lo + (hi - lo) / 2;
-    if (sorted_cells[mid] < target)
+    if (unique_keys[mid] < target)
       lo = mid + 1;
     else
       hi = mid;
@@ -86,111 +99,139 @@ __global__ void lower_bound_indptr_kernel(std::int32_t const* sorted_cells,
   indptr[c] = static_cast<std::int32_t>(lo);
 }
 
-std::int64_t run_aggregate_to_cells(std::int32_t const* cell_ids,
-                                    std::int32_t const* gene_ids,
-                                    std::int64_t N,
-                                    std::int32_t num_cells,
-                                    std::int32_t* out_indptr,  /* (num_cells+1,) */
-                                    std::int32_t* out_indices, /* scratch sized N */
-                                    std::int32_t* out_data,    /* scratch sized N */
-                                    cudaStream_t stream) {
-  DeviceScratch scratch{stream};
+template <typename KeyT>
+std::int64_t run_aggregate_to_cells_typed(std::int32_t const* cell_ids,
+                                          std::int32_t const* gene_ids,
+                                          std::int64_t N,
+                                          std::int32_t num_cells,
+                                          std::int32_t num_genes,
+                                          int gene_bits,
+                                          int key_bits,
+                                          std::int32_t* out_indptr,  /* (num_cells+1,) */
+                                          std::int32_t* out_indices, /* scratch sized N */
+                                          std::int32_t* out_data,    /* scratch sized N */
+                                          cudaStream_t stream) {
+  constexpr int block  = 256;
+  auto const sentinel  = static_cast<KeyT>(static_cast<std::uint64_t>(num_cells) << gene_bits);
+  auto const gene_mask = static_cast<KeyT>((std::uint64_t{1} << gene_bits) - 1);
 
-  if (N == 0) {
-    CS_CHECK(cudaMemsetAsync(out_indptr, 0, sizeof(std::int32_t) * (num_cells + 1), stream));
-    return 0;
+  DeviceScratch scratch{stream};
+  DeviceBuffer<KeyT> d_keys_0{static_cast<std::size_t>(N), stream};
+  DeviceBuffer<KeyT> d_keys_1{static_cast<std::size_t>(N), stream};
+  DeviceBuffer<std::int64_t> d_num_runs_dev{1, stream};
+
+  auto const grid = static_cast<unsigned>((N + block - 1) / block);
+  build_pair_keys_kernel<KeyT><<<grid, block, 0, stream>>>(
+      cell_ids, gene_ids, N, num_cells, num_genes, gene_bits, sentinel, d_keys_0.ptr);
+  CS_CHECK(cudaGetLastError());
+
+  // (cell_id, gene_id) packed in cell:high, gene:low, so the sort groups
+  // genes within cells. Invalid entries (sentinel) land at the end.
+  cub::DoubleBuffer<KeyT> d_keys{d_keys_0.ptr, d_keys_1.ptr};
+  {
+    std::size_t temp_bytes = 0;
+    CS_CHECK(cub::DeviceRadixSort::SortKeys(nullptr, temp_bytes, d_keys, N, 0, key_bits, stream));
+    scratch.resize(temp_bytes);
+    CS_CHECK(
+        cub::DeviceRadixSort::SortKeys(scratch.ptr, temp_bytes, d_keys, N, 0, key_bits, stream));
   }
 
-  constexpr int block = 256;
-
-  // 1--3. Pack, radix-sort, then RLE the keys. Scope the sort input/output
-  // buffers to their last use: cudaFreeAsync preserves stream ordering, so
-  // each large N-sized key buffer becomes reusable before the decode phase.
-  DeviceBuffer<std::uint64_t> d_unique_keys{static_cast<std::size_t>(N), stream};
-  DeviceBuffer<std::int32_t> d_run_counts{static_cast<std::size_t>(N), stream};
-  DeviceBuffer<std::int64_t> d_num_runs_dev{1, stream};
+  // RLE unique keys into the alternate key buffer and counts directly into out_data.
+  KeyT* const unique_keys = d_keys.Alternate();
   {
-    DeviceBuffer<std::uint64_t> d_keys_out{static_cast<std::size_t>(N), stream};
-    {
-      DeviceBuffer<std::uint64_t> d_keys_in{static_cast<std::size_t>(N), stream};
-      auto const grid = static_cast<unsigned>((N + block - 1) / block);
-      build_pair_keys_kernel<<<grid, block, 0, stream>>>(cell_ids, gene_ids, N, d_keys_in.ptr);
-      CS_CHECK(cudaGetLastError());
-
-      // (cell_id, gene_id) packed in cell:high, gene:low, so the sort groups
-      // genes within cells. Invalid entries (sentinel) land at the end.
-      std::size_t temp_bytes = 0;
-      CS_CHECK(cub::DeviceRadixSort::SortKeys(
-          nullptr, temp_bytes, d_keys_in.ptr, d_keys_out.ptr, N, 0, 64, stream));
-      scratch.resize(temp_bytes);
-      CS_CHECK(cub::DeviceRadixSort::SortKeys(
-          scratch.ptr, temp_bytes, d_keys_in.ptr, d_keys_out.ptr, N, 0, 64, stream));
-    }
-
     std::size_t temp_bytes = 0;
     CS_CHECK(cub::DeviceRunLengthEncode::Encode(nullptr,
                                                 temp_bytes,
-                                                d_keys_out.ptr,
-                                                d_unique_keys.ptr,
-                                                d_run_counts.ptr,
+                                                d_keys.Current(),
+                                                unique_keys,
+                                                out_data,
                                                 d_num_runs_dev.ptr,
                                                 N,
                                                 stream));
     scratch.resize(temp_bytes);
     CS_CHECK(cub::DeviceRunLengthEncode::Encode(scratch.ptr,
                                                 temp_bytes,
-                                                d_keys_out.ptr,
-                                                d_unique_keys.ptr,
-                                                d_run_counts.ptr,
+                                                d_keys.Current(),
+                                                unique_keys,
+                                                out_data,
                                                 d_num_runs_dev.ptr,
                                                 N,
                                                 stream));
   }
 
-  // Copy num_runs to size the decoded output; this synchronizes the stream.
-  std::int64_t num_runs_host = 0;
+  // Strip the trailing sentinel run on GPU so only a single D2H sync is needed.
+  strip_sentinel_run_kernel<KeyT><<<1, 1, 0, stream>>>(unique_keys, sentinel, d_num_runs_dev.ptr);
+  CS_CHECK(cudaGetLastError());
+
+  std::int64_t K = 0;
   CS_CHECK(cudaMemcpyAsync(
-      &num_runs_host, d_num_runs_dev.ptr, sizeof(std::int64_t), cudaMemcpyDeviceToHost, stream));
+      &K, d_num_runs_dev.ptr, sizeof(std::int64_t), cudaMemcpyDeviceToHost, stream));
   CS_CHECK(cudaStreamSynchronize(stream));
 
-  // Strip the trailing sentinel run, if any.  It's definitely at index
-  // num_runs-1 because the sentinel is the largest uint64.
-  std::int64_t K = num_runs_host;
-  if (K > 0) {
-    std::uint64_t last_key_host = 0;
-    CS_CHECK(cudaMemcpyAsync(&last_key_host,
-                             d_unique_keys.ptr + (K - 1),
-                             sizeof(std::uint64_t),
-                             cudaMemcpyDeviceToHost,
-                             stream));
-    CS_CHECK(cudaStreamSynchronize(stream));
-    if (last_key_host == CS_SENTINEL_KEY)
-      K -= 1;
-  }
-
   if (K == 0) {
-    CS_CHECK(cudaMemsetAsync(out_indptr, 0, sizeof(std::int32_t) * (num_cells + 1), stream));
+    CS_CHECK(cudaMemsetAsync(
+        out_indptr, 0, sizeof(std::int32_t) * (static_cast<std::size_t>(num_cells) + 1), stream));
   } else {
-    // 4. Decode unique keys into sorted_cells (temp) + out_indices (gene).
-    DeviceBuffer<std::int32_t> d_sorted_cells{static_cast<std::size_t>(K), stream};
     auto const dg = static_cast<unsigned>((K + block - 1) / block);
-    decode_unique_keys_kernel<<<dg, block, 0, stream>>>(
-        d_unique_keys.ptr, K, d_sorted_cells.ptr, out_indices);
+    decode_unique_genes_kernel<KeyT>
+        <<<dg, block, 0, stream>>>(unique_keys, K, gene_mask, out_indices);
     CS_CHECK(cudaGetLastError());
 
-    // Counts → out_data (D-to-D copy; CUB RLE already sized these correctly
-    // before the trim, and the trimmed tail we're dropping is past K).
-    CS_CHECK(cudaMemcpyAsync(
-        out_data, d_run_counts.ptr, sizeof(std::int32_t) * K, cudaMemcpyDeviceToDevice, stream));
-
-    // 5. Build indptr via lower_bound, one thread per row.
-    auto const ig = static_cast<unsigned>((num_cells + 1 + block - 1) / block);
-    lower_bound_indptr_kernel<<<ig, block, 0, stream>>>(
-        d_sorted_cells.ptr, K, num_cells, out_indptr);
+    auto const ig =
+        static_cast<unsigned>((static_cast<std::int64_t>(num_cells) + 1 + block - 1) / block);
+    lower_bound_indptr_kernel<KeyT>
+        <<<ig, block, 0, stream>>>(unique_keys, K, num_cells, gene_bits, out_indptr);
     CS_CHECK(cudaGetLastError());
   }
 
   return K;
+}
+
+// `num_genes` bounds the gene ids; 0 means any non-negative int32.
+std::int64_t run_aggregate_to_cells(std::int32_t const* cell_ids,
+                                    std::int32_t const* gene_ids,
+                                    std::int64_t N,
+                                    std::int32_t num_cells,
+                                    std::int32_t num_genes,
+                                    std::int32_t* out_indptr,  /* (num_cells+1,) */
+                                    std::int32_t* out_indices, /* scratch sized N */
+                                    std::int32_t* out_data,    /* scratch sized N */
+                                    cudaStream_t stream) {
+  if (N == 0 || num_cells == 0) {
+    CS_CHECK(cudaMemsetAsync(
+        out_indptr, 0, sizeof(std::int32_t) * (static_cast<std::size_t>(num_cells) + 1), stream));
+    return 0;
+  }
+
+  auto const gene_bits = num_genes > 0 ? bits_to_hold(static_cast<std::uint64_t>(num_genes)) : 31;
+  // Cells run to num_cells inclusive: the last value marks invalid pairs.
+  auto const key_bits   = gene_bits + bits_to_hold(static_cast<std::uint64_t>(num_cells) + 1);
+  auto const sentinel64 = static_cast<std::uint64_t>(num_cells) << gene_bits;
+
+  if (key_bits <= 32 && sentinel64 <= std::numeric_limits<std::uint32_t>::max()) {
+    return run_aggregate_to_cells_typed<std::uint32_t>(cell_ids,
+                                                       gene_ids,
+                                                       N,
+                                                       num_cells,
+                                                       num_genes,
+                                                       gene_bits,
+                                                       key_bits,
+                                                       out_indptr,
+                                                       out_indices,
+                                                       out_data,
+                                                       stream);
+  }
+  return run_aggregate_to_cells_typed<std::uint64_t>(cell_ids,
+                                                     gene_ids,
+                                                     N,
+                                                     num_cells,
+                                                     num_genes,
+                                                     gene_bits,
+                                                     key_bits,
+                                                     out_indptr,
+                                                     out_indices,
+                                                     out_data,
+                                                     stream);
 }
 
 // --- Batch merge: accumulated CSR + batch CSR → their exact sum --------------

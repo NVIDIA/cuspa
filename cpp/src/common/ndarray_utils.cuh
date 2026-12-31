@@ -12,36 +12,62 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace nb = nanobind;
 
 namespace cuspa {
 
-// --- nanobind surface -------------------------------------------------------
+// Polygons, the cached grid, and the query buffers can be allocated under
+// different CuPy allocators. Check the memory kind of each argument separately.
+struct DeviceArray : nb::ndarray<nb::c_contig> {
+  using ndarray::operator=;
+};
 
-template <typename Device>
-using DeviceArray = nb::ndarray<Device, nb::c_contig>;
+}  // namespace cuspa
 
-template <typename Device>
-static void _require_int32(DeviceArray<Device> const& a, char const* name) {
+namespace nanobind::detail {
+
+template <>
+struct type_caster<cuspa::DeviceArray> {
+  using Device  = ndarray<device::cuda, c_contig>;
+  using Managed = ndarray<device::cuda_managed, c_contig>;
+  NB_TYPE_CASTER(cuspa::DeviceArray,
+                 make_caster<Device>::Name + const_name(" | ") + make_caster<Managed>::Name)
+
+  bool from_python(handle src, std::uint32_t flags, cleanup_list* cleanup) noexcept {
+    // Import once, without an implicit copy that would discard output writes.
+    make_caster<ndarray<c_contig>> array;
+    if (!array.from_python(src, flags & ~cast_flags::convert, cleanup))
+      return false;
+    auto const kind = array.value.device_type();
+    if (kind != device::cuda::value && kind != device::cuda_managed::value)
+      return false;
+    value = std::move(array.value);
+    return true;
+  }
+};
+
+}  // namespace nanobind::detail
+
+namespace cuspa {
+
+static void _require_int32(DeviceArray const& a, char const* name) {
   if (a.dtype() != nb::dtype<std::int32_t>())
     throw std::invalid_argument(std::string{name} + " must be int32");
 }
 
-template <typename Device>
-static void _require_int64(DeviceArray<Device> const& a, char const* name) {
+static void _require_int64(DeviceArray const& a, char const* name) {
   if (a.dtype() != nb::dtype<std::int64_t>())
     throw std::invalid_argument(std::string{name} + " must be int64");
 }
 
-template <typename Device>
-static void _require_2xy(DeviceArray<Device> const& a, char const* name) {
+static void _require_2xy(DeviceArray const& a, char const* name) {
   if (a.ndim() != 2 || a.shape(1) != 2)
     throw std::invalid_argument(std::string{name} + " must have shape (N, 2)");
 }
 
-template <typename Device>
-static void _require_1d(DeviceArray<Device> const& a, char const* name) {
+static void _require_1d(DeviceArray const& a, char const* name) {
   if (a.ndim() != 1)
     throw std::invalid_argument(std::string{name} + " must be 1-D");
 }

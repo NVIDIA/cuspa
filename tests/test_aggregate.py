@@ -69,7 +69,7 @@ def test_aggregate_wraps_to_cupyx_csr():
     assert dense.tolist() == [[0, 0, 0, 2, 0]]
 
 
-def test_aggregate_to_cells_accumulates_batches_on_device():
+def test_aggregate_to_cells_accumulates_batches_on_device(monkeypatch):
     polys = _polys_from_squares([_square(0, 0, 1), _square(10, 10, 1)])
     points = cp.asarray(
         [[0.0, 0.0], [0.5, 0.5], [-0.5, -0.5], [10.0, 10.0], [5.0, 5.0]],
@@ -78,7 +78,11 @@ def test_aggregate_to_cells_accumulates_batches_on_device():
     gene_ids = cp.asarray([0, 0, 1, 2, 0], dtype=cp.int32)
 
     batches = [(points[:2], gene_ids[:2]), (points[2:], gene_ids[2:])]
-    streamed = cs.tl.aggregate_to_cells(batches, polys, num_genes=3)
+    with monkeypatch.context() as m:
+        m.setattr(aggregate_mod, "_INT32_MAX", 2)
+        slices = aggregate_mod._bounded_pairs(batches, polys.points_xy)
+        assert [len(p) for p, _, _ in slices] == [2, 2, 1]
+        streamed = cs.tl.aggregate_to_cells(batches, polys, num_genes=3)
     expected = _aggregate(points, gene_ids, polys, num_genes=3)
 
     assert type(streamed.data).__module__.split(".", 1)[0] == "cupy"
@@ -349,3 +353,255 @@ def test_csr_converts_to_torch():
 
     dense = csr.to_torch_sparse(dtype=torch.float32).to_dense().cpu().tolist()
     assert dense == [[0.0, 2.0]]
+
+
+@pytest.fixture
+def cell():
+    return _polys_from_squares([_square(0, 0, 1)])
+
+
+def _limited_gpu(cell, mib=2):
+    cell.ensure_index()
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=mib << 20)
+    return cp.cuda.using_allocator(pool.malloc)
+
+
+def _assert_host(csr, indptr, indices, data):
+    assert all(isinstance(a, np.ndarray) for a in (csr.indptr, csr.indices, csr.data))
+    assert csr.data.shape == csr.indices.shape
+    np.testing.assert_array_equal(csr.indptr, indptr)
+    np.testing.assert_array_equal(csr.indices, indices)
+    np.testing.assert_array_equal(csr.data, data)
+
+
+def test_numpy_aggregate_sizes_before_upload(cell):
+    xy = np.zeros((400_000, 4), dtype=np.float64)[:, ::2]
+    ids = np.zeros(len(xy), np.int32)
+    stream = cp.cuda.Stream(non_blocking=True)
+    with _limited_gpu(cell):
+        for block, _, _ in aggregate_mod._bounded_pairs([(xy, ids)], cell.points_xy):
+            assert isinstance(block, np.ndarray) and len(block) < len(xy)
+        result = _aggregate(xy, ids, cell, 1, stream=stream.ptr)
+        _assert_host(result, [0, 1], [0], [len(xy)])
+        with pytest.raises(TypeError, match="int32 gene_ids"):
+            _aggregate(xy, ids.astype(np.int64), cell, 1)
+
+
+@pytest.mark.parametrize(
+    "fail_at,one_shot",
+    [(None, None), (2, None), (1, 0), (1, 1), (1, 2)],
+    ids=["fits", "replay", "iterator_before", "iterator_at", "iterator_after"],
+)
+def test_numpy_aggregate_replays_only_reusable_pairs(
+    cell, monkeypatch, fail_at, one_shot
+):
+    points = np.array([[0, 0], [0, 0], [5, 5]], np.float32)
+    reads = []
+
+    class Batches(list):
+        def __iter__(self):
+            for i, batch in enumerate(super().__iter__()):
+                reads.append(i)
+                yield batch
+
+    merges = 0
+
+    def merge(a, b, **kwargs):
+        nonlocal merges
+        if a is not None:
+            merges += 1
+            if fail_at is not None and merges >= fail_at:
+                raise MemoryError("GPU merge exhausted its workspace")
+        return _merge_csr(a, b, **kwargs)
+
+    monkeypatch.setattr(aggregate_mod, "_merge_csr", merge)
+    batches = Batches((points, np.array([gene, 1, 0], np.int32)) for gene in range(4))
+    if one_shot is not None:
+        batches[one_shot] = iter(batches[one_shot])
+    csr = cs.tl.aggregate_to_cells(batches, cell, 4, num_cells=2)
+    if fail_at:
+        assert merges >= fail_at
+    passes = 2 if fail_at and one_shot is None else 1
+    assert reads == [0, 1, 2, 3] * passes
+    _assert_host(csr, [0, 4, 4], [0, 1, 2, 3], [1, 5, 1, 1])
+
+
+@pytest.mark.parametrize("source", ["numpy", "device", "iterator"])
+def test_exact_host_csr_handles_duplicates_and_empty_rows(monkeypatch, source):
+    from scipy.sparse import csr_matrix
+
+    polys = _polys_from_squares([_square(0, 0, 1), _square(5, 5, 1)])
+    xp = np if source == "numpy" else cp
+    points = xp.asarray([[0, 0], [0, 0], [5, 5], [0, 0], [9, 9]], np.float32)
+    ids = xp.asarray([514, 0, 514, -1, 6], np.int32)
+    monkeypatch.setattr(aggregate_mod, "_INT32_MAX", 2)
+
+    def exhausted(a, b, **kwargs):
+        if a is not None:
+            raise RuntimeError("CUDA error: out of memory")
+        return b
+
+    if xp is cp:
+        monkeypatch.setattr(aggregate_mod, "_merge_csr", exhausted)
+    batches = [(points, ids)] * 3
+    csr = cs.tl.aggregate_to_cells(
+        iter(batches) if source == "iterator" else batches, polys, 600, num_cells=5
+    )
+    _assert_host(csr, [0, 2, 3, 3, 3, 3], [0, 514, 514], [3, 3, 3])
+    assert csr.shape == (5, 600) and csr.indices.dtype == csr.indptr.dtype == np.int64
+    assert csr_matrix(
+        (csr.data, csr.indices, csr.indptr), shape=csr.shape
+    ).has_canonical_format
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["iterator", "cursor_wrapper"])
+@pytest.mark.parametrize("size", [4, 300_000], ids=["fits", "exceeds_gpu_limit"])
+def test_one_shot_numpy_aggregate(cell, wrapped, size):
+    batch = (np.zeros((size, 2), np.float32), np.arange(size, dtype=np.int32))
+    cursor = iter([batch, batch])
+
+    class Batches:
+        def __iter__(self):
+            yield from cursor
+
+    with _limited_gpu(cell):
+        csr = cs.tl.aggregate_to_cells(Batches() if wrapped else cursor, cell, size)
+    _assert_host(csr, [0, size], batch[1], 2)
+
+
+@pytest.mark.parametrize("xp", [np, cp])
+@pytest.mark.parametrize("host_labels", [False, True])
+def test_one_shot_aggregate_when_indptr_exceeds_device_memory(
+    cell, monkeypatch, xp, host_labels
+):
+    from cuspa.tl import _assign
+
+    points = xp.asarray([[0, 0], [0, 0], [5, 5]], dtype=xp.float32)
+    ids = xp.zeros(3, dtype=xp.int32)
+
+    def batches():
+        yield points, ids
+        ids.fill(1)  # A producer may reuse its storage.
+        yield points, ids
+
+    def full(*args):
+        raise MemoryError("no room for labels")
+
+    if host_labels:
+        monkeypatch.setattr(_assign, "_empty_int32_like", full)
+    with _limited_gpu(cell, mib=1):
+        csr = cs.tl.aggregate_to_cells(batches(), cell, 2, num_cells=300_000)
+    assert csr.shape == (300_000, 2)
+    assert isinstance(csr.indptr, np.ndarray)
+    assert csr.indptr[0] == 0 and (csr.indptr[1:] == 2).all()
+    assert csr.indices.tolist() == [0, 1] and csr.data.tolist() == [2, 2]
+
+
+def test_host_csr_rejects_count_overflow_across_batches():
+    key = np.zeros(1, np.int32)
+    first = [(key, key, np.asarray([value], np.int32)) for value in (2**31 - 1, 1)]
+    with pytest.raises(OverflowError):
+        aggregate_mod._host_csr((1, 1), first, None)
+
+
+def test_host_csr_rejects_missing_pairs_on_second_pass():
+    key = np.zeros(1, np.int32)
+    with pytest.raises(ValueError, match="changed between aggregation passes"):
+        aggregate_mod._host_csr((1, 1), [(key, key, None)], lambda: ())
+
+
+def test_aggregate_does_not_return_partial_input_on_source_error(cell):
+    def broken():
+        yield cp.zeros((1, 2), cp.float32), cp.zeros(1, cp.int32)
+        raise MemoryError("failed to load second batch")
+
+    with pytest.raises(MemoryError, match="second batch"):
+        cs.tl.aggregate_to_cells(broken(), cell, 1)
+
+
+@pytest.mark.parametrize("gene_column,counts", [("x", [2, 1]), ("y", [1, 2])])
+def test_dask_coordinate_as_gene_column(cell, gene_column, counts):
+    import dask.dataframe as dd
+    import pandas as pd
+
+    table = pd.DataFrame({"x": [0.5, 0.0, 0.0], "y": [0.0, 0.5, 0.5]})
+    frame = dd.from_pandas(table, npartitions=2)
+    for points in (frame, frame.sort_values("x")):
+        csr = cs.tl.aggregate_to_cells(points, cell, gene_column=gene_column)
+        assert csr.gene_names == ["0.0", "0.5"]
+        _assert_host(csr, [0, 2], [0, 1], counts)
+
+
+@pytest.fixture
+def transcripts(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.dataset as ds
+
+    table = pa.table({"x": [0.0], "y": [0.0], "feature_name": ["A"]})
+    ds.write_dataset(table, tmp_path, format="parquet")
+    return ds.dataset(tmp_path, format="parquet")
+
+
+@pytest.mark.parametrize("reader", ["row_groups", "partitions"])
+def test_host_result_oom_does_not_rescan_points(cell, transcripts, monkeypatch, reader):
+    import dask.dataframe as dd
+
+    from cuspa.io import _spatialdata
+
+    points = transcripts
+    if reader == "partitions":
+        points = dd.from_pandas(transcripts.to_table().to_pandas(), npartitions=1)
+    num_cells = 4096
+    empty = np.empty
+
+    def no_indptr(shape, *args, **kwargs):
+        if isinstance(shape, (tuple, list)) and tuple(shape) == (num_cells + 1,):
+            raise MemoryError("no room for host indptr")
+        return empty(shape, *args, **kwargs)
+
+    def rescan(*args, **kwargs):
+        pytest.fail("retried the read after a host output allocation failed")
+
+    monkeypatch.setattr(np, "empty", no_indptr)
+    monkeypatch.setattr(aggregate_mod, "_staged_host", rescan)
+    monkeypatch.setattr(_spatialdata, "_transcript_source", rescan)
+    with pytest.raises(MemoryError, match="no room for host indptr"):
+        cs.tl.aggregate_to_cells(points, cell, num_cells=num_cells)
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "ipc"])
+def test_aggregate_arrow_dataset(tmp_path, cell, fmt):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.dataset as ds
+
+    table = pa.table(
+        {
+            "x_location": [0.0, 0.5, 0.0, 0.0, 10.0],
+            "y_location": [0.0] * 5,
+            "gene": pa.array(["Z", None, "A", "Z", "outside"]).dictionary_encode(),
+        }
+    )
+    ds.write_dataset(table, tmp_path, format=fmt)
+    source = ds.dataset(tmp_path, format=fmt)
+    for view, names in [
+        (source, ["A", "Z", "outside"]),
+        (source.filter(ds.field("x_location") < 1.0), ["A", "Z"]),
+        (source.filter(ds.field("x_location") > 100.0), []),
+    ]:
+        csr = cs.tl.aggregate_to_cells(view, cell, gene_column="gene")
+        assert csr.shape == (1, len(names))
+        assert csr.gene_names == names
+        if names:
+            _assert_host(csr, [0, 2], [0, 1], [1, 2])
+        else:
+            _assert_host(csr, [0, 0], [], [])
+
+
+def test_aggregate_validates_num_genes_and_num_cells_upfront(cell, transcripts):
+    for bad_genes in (True, False, -1, 2**31, 1.5):
+        with pytest.raises(ValueError, match="num_genes"):
+            cs.tl.aggregate_to_cells(transcripts, cell, num_genes=bad_genes)
+    for bad_cells, error in [(True, TypeError), (-1, ValueError), (0, ValueError)]:
+        with pytest.raises(error, match="num_cells"):
+            cs.tl.aggregate_to_cells(transcripts, cell, num_cells=bad_cells)

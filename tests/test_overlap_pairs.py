@@ -9,6 +9,7 @@ cp = pytest.importorskip("cupy")
 import numpy as np
 
 import cuspa as cs
+from cuspa.tl import _assign
 
 
 def _square(cx: float, cy: float, r: float, dtype=cp.float32):
@@ -51,6 +52,26 @@ def test_overlap_pairs_overlapping_polygons_multi_assign():
     pairs = cp.asnumpy(cs.tl.overlap_pairs(points, polys))
     assert pairs.shape == (3, 2)
     assert sorted(map(tuple, pairs.tolist())) == [(0, 0), (0, 1), (1, 0)]
+
+
+@pytest.mark.parametrize("predicate", ["contains", "intersects"])
+@pytest.mark.parametrize("dtype", [cp.float32, cp.float64])
+def test_overlap_labels_match_first_hit(predicate, dtype):
+    # The first point's first match is beyond the 64 cached candidates.
+    polys = _polys_from_squares(
+        [_square(0, 0, 1, dtype)] * 64 + [_square(5, 0, 1, dtype)] * 2
+    )
+    polys.ensure_index(nx=1, ny=1)
+    points = cp.asarray([[5, 0], [1, 0], [2, 0], [99, 0]], dtype=dtype)
+    for xy in (points, points[2:], points[:0]):
+        pairs, labels = cs.tl.overlap_pairs(
+            xy.ravel(), polys, predicate=predicate, return_labels=True
+        )
+        assert labels.dtype == cp.int32
+        expected = cs.tl.assign_points(xy, polys, predicate=predicate)
+        cp.testing.assert_array_equal(labels, expected)
+        expected = cs.tl.overlap_pairs(xy, polys, predicate=predicate)
+        cp.testing.assert_array_equal(pairs, expected)
 
 
 def test_overlap_pairs_empty_when_no_hits():
@@ -163,3 +184,52 @@ def test_overlap_pairs_int32_max_input_points():
     points[-1] = 0
     pairs = cs.tl.overlap_pairs(points, polys)
     assert cp.asnumpy(pairs).tolist() == [[n_points - 1, 0]]
+
+
+@pytest.mark.parametrize("device_points", [False, True])
+def test_overlap_batches_dense_points_and_keeps_global_ids(monkeypatch, device_points):
+    polys = _polys_from_squares([_square(0, 0, 1)] * 7)
+    points = cp.asarray([[0, 0], [3, 3], [1, 0], [0, 0]], dtype=cp.float32)
+    expected = cs.tl.overlap_pairs(points, polys, predicate="intersects").get()
+    monkeypatch.setattr(_assign, "_ASSIGN_WORK_BYTES", 128)
+    allocate = _assign._empty_int32_like
+
+    def limited(ref, shape):
+        if shape[0] > 4:
+            raise MemoryError
+        return allocate(ref, shape)
+
+    monkeypatch.setattr(_assign, "_empty_int32_like", limited)
+    stream = cp.cuda.Stream(non_blocking=True)
+    source = points if device_points else iter([points[:2].get(), points[2:].get()])
+    result, labels = cs.tl.overlap_pairs(
+        source, polys, predicate="intersects", stream=stream.ptr, return_labels=True
+    )
+    assert isinstance(result, np.ndarray) and result.dtype == np.int64
+    np.testing.assert_array_equal(result, expected)
+    assert isinstance(labels, np.ndarray) and labels.dtype == np.int32
+    np.testing.assert_array_equal(labels, [0, -1, 0, 0])
+
+
+@pytest.mark.parametrize("hits", [0, 1])
+def test_overlap_pages_masks_zero_and_single_match(monkeypatch, hits):
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    points = cp.asarray([[0, 0] if hits else [10, 10], [20, 20]], cp.float32)
+    allocated = []
+    real_empty_like = _assign._empty_like
+
+    def track(ref, shape, dtype):
+        if isinstance(shape, tuple):
+            allocated.append(shape)
+        return real_empty_like(ref, shape, dtype)
+
+    monkeypatch.setattr(_assign, "_empty_like", track)
+    masks = cp.empty(2, dtype=cp.int64)
+    pages = list(
+        _assign._overlap_pages(points, polys, "contains", 0, 1000, masks=masks)
+    )
+    # Allocate only the actual matches, even with a large page limit.
+    assert allocated == [(1, 2)] * hits
+    assert len(pages) == hits
+    if hits:
+        assert pages[0].tolist() == [[0, 0]]
