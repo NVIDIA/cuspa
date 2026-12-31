@@ -224,6 +224,13 @@ def test_sort_csr_rows_invalid_rank(rank):
         _core.sort_csr_rows(*arrays, 2)
 
 
+def test_sort_csr_rows_rejects_invalid_interior_indptr_when_empty():
+    indptr = cp.asarray([0, 5, 0], cp.int32)
+    empty = cp.empty(0, cp.int32)
+    with pytest.raises(ValueError, match="CSR indptr"):
+        _core.sort_csr_rows(indptr, empty, empty, empty, 0)
+
+
 @pytest.mark.parametrize("pt_dtype", [cp.float32, cp.float64])
 @pytest.mark.parametrize("poly_dtype", [cp.float32, cp.float64])
 def test_soa_query_bindings_match_aos(pt_dtype, poly_dtype):

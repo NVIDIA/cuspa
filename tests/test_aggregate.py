@@ -605,3 +605,53 @@ def test_aggregate_validates_num_genes_and_num_cells_upfront(cell, transcripts):
     for bad_cells, error in [(True, TypeError), (-1, ValueError), (0, ValueError)]:
         with pytest.raises(error, match="num_cells"):
             cs.tl.aggregate_to_cells(transcripts, cell, num_cells=bad_cells)
+
+
+def test_staged_host_detects_new_genes_after_empty_pass(tmp_path, cell, monkeypatch):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.dataset as ds
+    import pyarrow.parquet as pq
+
+    from cuspa.io import _points, _staging
+
+    path = tmp_path / "transcripts.parquet"
+    empty_genes = pa.table(
+        {
+            "x": pa.array([0.0, 0.5], type=pa.float32()),
+            "y": pa.array([0.0, 0.0], type=pa.float32()),
+            "gene": pa.array([None, None], type=pa.string()).dictionary_encode(),
+        }
+    )
+    with_genes = pa.table(
+        {
+            "x": pa.array([0.0, 0.5], type=pa.float32()),
+            "y": pa.array([0.0, 0.0], type=pa.float32()),
+            "gene": pa.array(["A", "B"], type=pa.string()).dictionary_encode(),
+        }
+    )
+    pq.write_table(empty_genes, path)
+    plan = _points._row_groups(ds.dataset(path, format="parquet"), "gene")
+    assert plan is not None
+
+    calls = 0
+
+    def read_with_changed_genes(self, i, columns=None, *, filtered=True):
+        nonlocal calls
+        calls += 1
+        table = empty_genes if calls == 1 else with_genes
+        return table.select(list(columns or self.columns))
+
+    def count(points, codes, bound):
+        return aggregate_mod._aggregate_one_batch(
+            points,
+            codes,
+            cell,
+            aggregate_mod._INT32_MAX,
+            num_cells=1,
+            stream=0,
+            bound=bound,
+        )
+
+    monkeypatch.setattr(_points.RowGroups, "read", read_with_changed_genes)
+    with pytest.raises(_staging.Unreadable, match="genes changed between the reads"):
+        aggregate_mod._staged_host(plan, count, None, 1, 1)

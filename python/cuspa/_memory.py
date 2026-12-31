@@ -9,6 +9,19 @@ import sys
 import numpy as np
 
 
+class _HostMemoryError(MemoryError):
+    """Host allocation failure that retrying with smaller GPU batches cannot fix."""
+
+
+@contextlib.contextmanager
+def _host_memory():
+    """Say that it is the host that has no room: no other step needs less."""
+    try:
+        yield
+    except MemoryError as exc:
+        raise _HostMemoryError(str(exc)) from exc
+
+
 def _collect_host(chunks, dtype, tail=(), *, size=None, out=None):
     """Fill the output directly, growing a host buffer only for unknown row counts."""
     dtype = np.dtype(dtype)

@@ -235,3 +235,104 @@ def test_from_spatialdata_accepts_multipolygon():
     points = cp.asarray([[0.0, 0.0], [5.0, 5.0], [10.0, 10.0]], dtype=cp.float32)
     ids = cs.tl.assign_points(points, polys)
     assert ids.tolist() == [0, 0, -1]
+
+
+def test_transcripts_from_spatialdata_missing_gene_column_raises(tmp_path):
+    df = pd.DataFrame({"x": [0.0, 1.0], "y": [0.0, 1.0], "gene": ["A", "B"]})
+    # SpatialData PointsModel without feature_key (defaults to "feature_name").
+    sdata = sd.SpatialData(points={"tx": sd.models.PointsModel.parse(df)})
+    with pytest.raises(ValueError, match=r"feature_name.*available columns.*gene"):
+        cs.io.transcripts_from_spatialdata(sdata, "tx")
+
+    # Eager pandas frame and explicit typo.
+    with pytest.raises(ValueError, match=r"typo.*available columns.*gene"):
+        cs.io.transcripts_from_spatialdata({"tx": df}, "tx", gene_column="typo")
+
+    # Parquet-backed Dask frame raises before reading.
+    path = tmp_path / "tx.parquet"
+    df.to_parquet(path)
+    ddf = dd.read_parquet(path)
+    with pytest.raises(ValueError, match=r"feature_name.*available columns.*gene"):
+        cs.io.transcripts_from_spatialdata({"tx": ddf}, "tx")
+
+    # Passing gene_column=None explicitly skips gene labels without warning.
+    for frame in (sdata["tx"], df, ddf):
+        tx = cs.io.transcripts_from_spatialdata({"tx": frame}, "tx", gene_column=None)
+        assert tx.xy.shape == (2, 2)
+        assert tx.gene_ids is None
+        assert tx.gene_names is None
+
+
+def test_transcripts_from_spatialdata_uses_feature_key_metadata():
+    df = pd.DataFrame(
+        {
+            "x": [0.0, 0.5],
+            "y": [0.0, 0.5],
+            "gene": ["A", "B"],
+            "feature_name": ["X", "Y"],
+        }
+    )
+    points = sd.models.PointsModel.parse(df, feature_key="gene")
+    cells = gpd.GeoDataFrame({"cell_id": [0]}, geometry=[_square_geom(0, 0, 1.0)])
+    sdata = sd.SpatialData(
+        shapes={"cells": sd.models.ShapesModel.parse(cells)},
+        points={"tx": points},
+    )
+
+    tx = cs.io.transcripts_from_spatialdata(sdata, "tx")
+    assert tx.gene_names == ["A", "B"]
+
+    # Explicit gene_column overrides feature_key metadata.
+    explicit = cs.io.transcripts_from_spatialdata(
+        sdata, "tx", gene_column="feature_name"
+    )
+    assert explicit.gene_names == ["X", "Y"]
+
+    # aggregate_to_cells also picks up feature_key by default.
+    polys = cs.io.from_spatialdata(sdata, "cells")
+    csr = cs.tl.aggregate_to_cells(sdata["tx"], polys)
+    assert csr.gene_names == ["A", "B"]
+    assert csr.data.tolist() == [1, 1]
+
+
+@pytest.mark.parametrize("backend", ["pandas", "dask", "parquet"])
+def test_transcripts_from_spatialdata_warns_on_missing_gene_labels(tmp_path, backend):
+    df = pd.DataFrame(
+        {
+            "x": [0.0, 1.0, 2.0, 3.0],
+            "y": [0.0, 1.0, 2.0, 3.0],
+            "feature_name": ["A", None, "B", None],
+        }
+    )
+    if backend == "pandas":
+        pts = df
+    elif backend == "dask":
+        pts = dd.from_pandas(df, npartitions=2)
+    else:
+        path = tmp_path / "missing.parquet"
+        df.to_parquet(path, row_group_size=2)
+        pts = dd.read_parquet(path)
+
+    with pytest.warns(UserWarning, match=r"2 transcripts with missing gene labels"):
+        tx = cs.io.transcripts_from_spatialdata({"tx": pts}, "tx")
+    assert tx.gene_names == ["A", "B"]
+    assert tx.gene_ids.get().tolist() == [0, -1, 1, -1]
+
+    # Clean data emits no warning.
+    clean = df.dropna().reset_index(drop=True)
+    clean_pts = (
+        clean
+        if backend == "pandas"
+        else dd.from_pandas(clean, npartitions=2)
+        if backend == "dask"
+        else (
+            clean.to_parquet(tmp_path / "clean.parquet"),
+            dd.read_parquet(tmp_path / "clean.parquet"),
+        )[1]
+    )
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        cs.io.transcripts_from_spatialdata({"tx": clean_pts}, "tx")
+    assert not [w for w in caught if "missing gene" in str(w.message)]

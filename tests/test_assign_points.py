@@ -95,23 +95,39 @@ def test_assign_numpy_under_workspace_limit():
     assert empty.shape == (0,) and empty.dtype == np.int32
 
 
-@pytest.mark.parametrize("source", ["numpy", "pandas", "arrow"])
+@pytest.mark.parametrize("source", ["numpy", "dict", "list", "pandas", "arrow", "cupy"])
 def test_assign_rejects_output_overlapping_coordinates(source):
     xy = np.arange(8, dtype=np.float32).reshape(2, 4)
     x, y = xy
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    if source == "cupy":
+        d_xy = cp.arange(8, dtype=cp.float32).reshape(4, 2)
+        with pytest.raises(ValueError, match="overlap input coordinates"):
+            cs.tl.assign_points(d_xy, polys, out=d_xy.ravel()[:4].view(cp.int32))
+        return
     if source == "pandas":
         pd = pytest.importorskip("pandas")
         points = pd.DataFrame({"x": x, "y": y}, copy=False)
     elif source == "arrow":
         pa = pytest.importorskip("pyarrow")
         points = pa.table({"x_location": x, "y_location": y})
+    elif source == "dict":
+        points = {"x": x, "y": y}
+    elif source == "list":
+        points = [xy[:, :2].T, xy[:, 2:].T]
     else:
         points = xy.T
-    polys = _polys_from_squares([_square(0, 0, 1)])
     for axis in (x, y):
         # Writing the first labels would overwrite coordinates of later rows.
         with pytest.raises(ValueError, match="overlap input coordinates"):
             cs.tl.assign_points(points, polys, out=axis[::-1].view(np.int32))
+
+
+def test_assign_empty_points_rejects_mismatched_out():
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    pts = cp.empty((0, 2), dtype=cp.float32)
+    with pytest.raises(ValueError, match="out_cell_id size must equal"):
+        cs.tl.assign_points(pts, polys, out=cp.empty(2, dtype=cp.int32))
 
 
 @pytest.mark.parametrize("pinned", [True, False])
@@ -489,26 +505,28 @@ def test_float64_orientation_at_extreme_scales(predicate, a, b):
     _check_triangle([[a, a], [b, a], [b, b]], points, np.array([1, 0, -1]), predicate)
 
 
+@pytest.mark.parametrize("dtype", [cp.float32, cp.float64])
 @pytest.mark.parametrize("predicate", ["contains", "intersects"])
-def test_float64_nan_coordinates_never_match(predicate):
-    polys = _polys_from_squares([_square(0, 0, 1, cp.float64)])
+def test_nan_coordinates_never_match(dtype, predicate):
+    polys = _polys_from_squares([_square(0, 0, 1, dtype)])
     pts = cp.asarray(
-        [[np.nan, 0.0], [0.0, np.nan], [np.nan, np.nan], [0.0, 0.0]],
-        dtype=cp.float64,
+        [[np.nan, 0.0], [0.0, np.nan], [np.nan, np.nan], [0.0, 0.0], [-5.0, 0.0]],
+        dtype=dtype,
     )
     labels = cs.tl.assign_points(pts, polys, predicate=predicate).get()
-    assert labels.tolist() == [-1, -1, -1, 0]
+    assert labels.tolist() == [-1, -1, -1, 0, -1]
     pairs = cs.tl.overlap_pairs(pts, polys, predicate=predicate).get()
     assert pairs.tolist() == [[3, 0]]
 
     # A polygon with a NaN vertex must not fabricate phantom crossings even if
     # the raw kernel is called directly without Polygons.validate().
-    bad_xy = polys.points_xy.copy()
-    bad_xy[1, 0] = cp.nan
-    out = cp.empty(len(pts), dtype=cp.int32)
     grid = _assign._grid_args(polys, 0)[:-1]
-    _core.assign_points(pts, *grid, bad_xy, out, int(predicate == "intersects"), 0)
-    assert out[:3].get().tolist() == [-1, -1, -1]
+    out = cp.empty(len(pts), dtype=cp.int32)
+    for bad_vertex in (1, 2):
+        bad_xy = polys.points_xy.copy()
+        bad_xy[bad_vertex, 0] = cp.nan
+        _core.assign_points(pts, *grid, bad_xy, out, int(predicate == "intersects"), 0)
+        assert out.get().tolist() == [-1, -1, -1, -1, -1]
 
 
 @pytest.fixture
@@ -547,3 +565,23 @@ def test_assign_reuses_host_labels_after_staged_failure(
     labels = cs.tl.assign_points(*staged_points)
     assert labels is allocated[0]
     assert labels.tolist() == [0, -1, 0]
+
+
+def test_assign_staged_recovers_when_file_grows_before_read(tmp_path, monkeypatch):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.dataset as ds
+
+    table = pa.table({"x": [0.0, 5.0, 0.25, 0.5], "y": [0.0, 5.0, -0.25, 0.5]})
+    ds.write_dataset(table, tmp_path, format="parquet")
+    polys = _polys_from_squares([_square(0, 0, 1)])
+    source = ds.dataset(tmp_path, format="parquet")
+
+    real_plan = _assign._staged_plan
+
+    def stale_plan(points, polygons):
+        plan = real_plan(points, polygons)
+        return plan._replace(rows=(2,))
+
+    monkeypatch.setattr(_assign, "_staged_plan", stale_plan)
+    labels = cs.tl.assign_points(source, polys)
+    assert labels.tolist() == [0, -1, 0, 0]

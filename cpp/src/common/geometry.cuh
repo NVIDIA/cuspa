@@ -206,16 +206,20 @@ __device__ inline bool is_point_in_polygon(T px,
 
       bool const finite_edge = std::is_same_v<T, double> ? (!a_nan && !b_nan) : true;
       if (finite_edge && ky >= (kay < kby ? kay : kby) && ky <= (kay < kby ? kby : kay)) {
-        // Half-open in y, so a vertex on the ray counts for one of its edges.
-        bool const crosses_line = (kay > ky) != (kby > ky);
-        if (kx < (kax < kbx ? kax : kbx)) {
-          inside ^= crosses_line;
-        } else if (kx <= (kax < kbx ? kbx : kax)) {
-          int const side = orientation(ax, ay, bx, by, px, py);
-          if (side == 0)
-            return edge_inclusive != 0;
-          // The point is left of an upward edge or right of a downward one.
-          inside ^= crosses_line && ((side > 0) == (kby > kay));
+        bool const finite_x =
+            std::is_same_v<T, double> ? true : (!is_nan_key(kax) && !is_nan_key(kbx));
+        if (finite_x) {
+          // Half-open in y, so a vertex on the ray counts for one of its edges.
+          bool const crosses_line = (kay > ky) != (kby > ky);
+          if (kx < (kax < kbx ? kax : kbx)) {
+            inside ^= crosses_line;
+          } else if (kx <= (kax < kbx ? kbx : kax)) {
+            int const side = orientation(ax, ay, bx, by, px, py);
+            if (side == 0)
+              return edge_inclusive != 0;
+            // The point is left of an upward edge or right of a downward one.
+            inside ^= crosses_line && ((side > 0) == (kby > kay));
+          }
         }
       }
 
